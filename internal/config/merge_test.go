@@ -2108,3 +2108,25 @@ func TestMergePackagesSamePackage(t *testing.T) {
 		})
 	}
 }
+
+// A configurations[] command keeps its stage through a merge, and the merged list keeps
+// the order the commands were given in (defaults first, then the user's).
+func TestMergeConfigurationsPreservesStage(t *testing.T) {
+	merged := mergeConfigurations(
+		[]ConfigurationInfo{{Cmd: "default-late", Stage: ConfigurationStageFinalize}, {Cmd: "default-early"}},
+		[]ConfigurationInfo{{Cmd: "user-late", Stage: ConfigurationStageFinalize}},
+	)
+	want := []ConfigurationInfo{
+		{Cmd: "default-late", Stage: ConfigurationStageFinalize},
+		{Cmd: "default-early"},
+		{Cmd: "user-late", Stage: ConfigurationStageFinalize},
+	}
+	if len(merged) != len(want) {
+		t.Fatalf("merged %d commands, want %d: %+v", len(merged), len(want), merged)
+	}
+	for i := range want {
+		if merged[i] != want[i] {
+			t.Errorf("merged[%d] = %+v, want %+v", i, merged[i], want[i])
+		}
+	}
+}

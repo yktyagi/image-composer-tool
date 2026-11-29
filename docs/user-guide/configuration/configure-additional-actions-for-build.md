@@ -142,6 +142,38 @@ The build process follows this sequence:
 
 1. **Package Installation**: All packages listed in `packages` are installed
 2. **Custom Configurations**: Commands in `configurations` are executed sequentially
+3. **Bootloader and initramfs**: ICT installs the bootloader and builds the initramfs
+4. **Finalize Configurations**: Commands marked `stage: finalize` are executed sequentially
+5. **Sealing**: the SBOM, read-only root, disk encryption, UKI and image signing
+
+### Stages
+
+By default a command runs in step 2, before the bootloader and initramfs exist. Some installers
+expect a complete, bootable system: they rebuild the initramfs, read the boot partition or
+regenerate the GRUB configuration. Mark such a command `stage: finalize` to run it in step 4:
+
+```yaml
+systemConfig:
+  configurations:
+    - cmd: "echo runs before the bootloader is installed"
+    - cmd: "/opt/vendor/install.sh"
+      stage: finalize        # runs after the bootloader and initramfs are built
+```
+
+Step 4 is the last point at which the image's content can change. Everything in step 5 records or
+locks in what is on the image, so a command that ran after it would be missing from the SBOM or
+would invalidate the signature, the read-only root or the encryption.
+
+Things to know:
+
+- `stage` accepts `""` (the default) or `finalize`; anything else, and any other key in a
+  `configurations` entry, is rejected when the template is loaded.
+- Commands of one stage run in the order they are listed.
+- With the `systemd-boot` bootloader (UKI), ICT builds the initramfs again after step 4, so changes
+  a command made to the initramfs are replaced by that build.
+- Overlay builds run every command in the order given, whatever its stage.
+- The proxy settings for the deployed system are written after the finalize commands, so they
+  never apply to commands that run during the build.
 
 
 ## Best Practices

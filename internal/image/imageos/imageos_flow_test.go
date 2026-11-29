@@ -124,6 +124,78 @@ func TestAddImageConfigs(t *testing.T) {
 	})
 }
 
+// The default stage runs the commands that carry no stage, in order, and leaves the
+// finalize ones for finalizeImageConfig, which runs only those. A command with an unknown
+// stage is an error, never silently skipped.
+func TestConfigurationStages(t *testing.T) {
+	originalExecutor := shell.Default
+	t.Cleanup(func() { shell.Default = originalExecutor })
+
+	cmds := []config.ConfigurationInfo{
+		{Cmd: "echo first"},
+		{Cmd: "echo late", Stage: config.ConfigurationStageFinalize},
+		{Cmd: "echo second", Stage: config.ConfigurationStageDefault},
+	}
+	template := &config.ImageTemplate{SystemConfig: config.SystemConfig{Configurations: cmds}}
+	ran := func(rec *recordingExecutor) string { return strings.Join(rec.cmds, "\n") }
+
+	t.Run("default stage skips finalize commands, keeps order", func(t *testing.T) {
+		rec := &recordingExecutor{}
+		shell.Default = rec
+		if err := addImageConfigs(t.TempDir(), template); err != nil {
+			t.Fatalf("addImageConfigs() err = %v", err)
+		}
+		got := ran(rec)
+		if strings.Contains(got, "late") {
+			t.Errorf("finalize command ran in the default stage:\n%s", got)
+		}
+		if len(rec.cmds) != 2 || !strings.Contains(rec.cmds[0], "first") || !strings.Contains(rec.cmds[1], "second") {
+			t.Errorf("default stage ran %v, want [first second] in order", rec.cmds)
+		}
+	})
+
+	t.Run("finalize stage runs only the finalize commands", func(t *testing.T) {
+		rec := &recordingExecutor{}
+		shell.Default = rec
+		if err := finalizeImageConfig(t.TempDir(), template); err != nil {
+			t.Fatalf("finalizeImageConfig() err = %v", err)
+		}
+		if len(rec.cmds) != 1 || !strings.Contains(rec.cmds[0], "late") {
+			t.Errorf("finalize stage ran %v, want only the late command", rec.cmds)
+		}
+	})
+
+	t.Run("no finalize commands is a no-op", func(t *testing.T) {
+		rec := &recordingExecutor{}
+		shell.Default = rec
+		plain := &config.ImageTemplate{SystemConfig: config.SystemConfig{Configurations: []config.ConfigurationInfo{{Cmd: "echo x"}}}}
+		if err := finalizeImageConfig(t.TempDir(), plain); err != nil {
+			t.Fatalf("finalizeImageConfig() err = %v", err)
+		}
+		if len(rec.cmds) != 0 {
+			t.Errorf("ran %v, want nothing", rec.cmds)
+		}
+	})
+
+	t.Run("unknown stage is an error", func(t *testing.T) {
+		rec := &recordingExecutor{}
+		shell.Default = rec
+		bad := &config.ImageTemplate{SystemConfig: config.SystemConfig{Configurations: []config.ConfigurationInfo{{Cmd: "echo x", Stage: "post-boot"}}}}
+		for name, run := range map[string]func() error{
+			"default":  func() error { return addImageConfigs(t.TempDir(), bad) },
+			"finalize": func() error { return finalizeImageConfig(t.TempDir(), bad) },
+		} {
+			err := run()
+			if err == nil || !strings.Contains(err.Error(), "unknown configurations stage") {
+				t.Errorf("%s stage: err = %v, want an unknown-stage error", name, err)
+			}
+		}
+		if len(rec.cmds) != 0 {
+			t.Errorf("a command with an unknown stage ran: %v", rec.cmds)
+		}
+	})
+}
+
 // recordingExecutor captures the exact command string handed to ExecCmd,
 // bypassing shell.MockExecutor's pattern matching so a test can assert the
 // literal built command rather than just that some pattern matched it.
