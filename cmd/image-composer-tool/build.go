@@ -309,8 +309,9 @@ func executeBuild(cmd *cobra.Command, args []string) error {
 	}
 
 	// For ISO builds, validate prerequisites (e.g., live-installer binary)
-	// before starting expensive provider init and package downloads
-	if template.Target.ImageType == "iso" {
+	// before starting expensive provider init and package downloads. An ISO overlay
+	// reuses the baseline ISO's own installer, so it needs neither.
+	if template.Target.ImageType == "iso" && !template.IsISOOverlay() {
 		if err := isomaker.ValidateISOPrerequisites(template); err != nil {
 			return fmt.Errorf("ISO prerequisites check failed: %w", err)
 		}

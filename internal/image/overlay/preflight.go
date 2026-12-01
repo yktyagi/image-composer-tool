@@ -53,6 +53,7 @@ const (
 	ruleUnsatisfiedDep       = "unsatisfiable-versioned-dependency"
 	ruleReplaceKernelInvalid = "replaceKernel-no-kernel-installed"
 	ruleReplaceKernelAmbig   = "replaceKernel-ambiguous"
+	ruleGrubDefaultNoKernel  = "grubDefault-names-no-installed-kernel"
 )
 
 // bootloaderPackagePrefixes are package-name prefixes (case-insensitive) that
@@ -84,10 +85,11 @@ var bootloaderPackagePrefixes = []string{
 // userspace kernel-adjacent packages ("linux-libc-dev", "linux-tools-common",
 // "kernel-headers") that carry no boot entry and are safe to upgrade.
 var kernelImagePackagePrefixes = []string{
-	"linux-image",  // Debian/Ubuntu bootable kernel image
-	"kernel-image", // some distros' explicit image package
-	"kernel-core",  // rpm modular kernel: the bootable core
-	"kernel",       // rpm monolithic kernel image ("kernel", "kernel-5.14...")
+	"linux-image",       // Debian/Ubuntu bootable kernel image
+	"linux-intel-image", // Intel mainline kernel builds (linux-intel-image-<ver>-amd64)
+	"kernel-image",      // some distros' explicit image package
+	"kernel-core",       // rpm modular kernel: the bootable core
+	"kernel",            // rpm monolithic kernel image ("kernel", "kernel-5.14...")
 }
 
 // kernelSafeExactNames are kernel-prefixed package names that are NOT bootable
@@ -655,6 +657,9 @@ func EvaluatePreflight(in PreflightInput) *PreflightReport {
 				if isSameKernelBuildComponent(in.Family, chosen, chosenVersion, img, imgVersion) {
 					continue
 				}
+				if isDeclaredExtraKernel(in.Policy, img) {
+					continue
+				}
 				extra = append(extra, img)
 			}
 			if len(extra) > 0 {
@@ -666,6 +671,17 @@ func EvaluatePreflight(in PreflightInput) *PreflightReport {
 							chosen, strings.Join(extra, ", ")),
 					},
 					Rule: ruleReplaceKernelAmbig,
+				})
+			}
+			if releases := grubDefaultKernelReleases(in.Family, in.Policy.GrubDefault, in.Resolved, in.ResolvedClosure); len(releases) > 0 {
+				report.Violations = append(report.Violations, PolicyViolation{
+					Action: PlannedAction{
+						Type:    ActionAdd,
+						Package: req,
+						Detail: fmt.Sprintf("overlayPolicy.grubDefault %q does not mention any kernel the build installs (%s); the installed system would ignore it and boot GRUB's own default",
+							in.Policy.GrubDefault, strings.Join(releases, ", ")),
+					},
+					Rule: ruleGrubDefaultNoKernel,
 				})
 			}
 		}
@@ -1653,6 +1669,9 @@ func describeViolation(v PolicyViolation) string {
 	if v.Rule == ruleReplaceKernelAmbig {
 		msg += " (overlayPolicy.replaceKernel.package must resolve to exactly one bootable kernel image; narrow the pattern so it matches a single kernel)"
 	}
+	if v.Rule == ruleGrubDefaultNoKernel {
+		msg += " (write the menu entry of an installed kernel, for example \"Advanced options for Ubuntu>Ubuntu, with Linux <release>\")"
+	}
 	if a.ConflictWith != "" && a.Type == ActionConflict {
 		msg += fmt.Sprintf(" (conflicts with %q)", a.ConflictWith)
 	}
@@ -1660,4 +1679,56 @@ func describeViolation(v PolicyViolation) string {
 		msg += fmt.Sprintf(" (%s)", a.Detail)
 	}
 	return msg
+}
+
+// isDeclaredExtraKernel reports whether img is an extra bootable kernel image the
+// template asked for by name: it is listed in replaceKernel.additionalPackages AND
+// overlayPolicy.grubDefault pins the default boot entry. The exactly-one-kernel rule
+// exists because GRUB defaults to the first entry on the assumption that the chosen
+// replacement is the only new kernel; with an explicit grubDefault that assumption
+// is no longer made, so a second kernel (for example a real-time variant booted from
+// the same menu) is a deliberate choice. A kernel that only arrives as a dependency
+// or through systemConfig.packages is still rejected.
+func isDeclaredExtraKernel(policy config.OverlayPolicy, img string) bool {
+	if policy.ReplaceKernel == nil || strings.TrimSpace(policy.GrubDefault) == "" {
+		return false
+	}
+	for _, entry := range policy.ReplaceKernel.AdditionalPackages {
+		if matchReplacementRequest(requestedBaseName(PackageManagerAPT, entry), img) {
+			return true
+		}
+	}
+	return false
+}
+
+// grubDefaultKernelReleases checks overlayPolicy.grubDefault against the kernels the
+// build installs. It returns the releases of those kernels (for the message) when
+// grubDefault is a menu entry title that mentions none of them, and nil when the
+// value is fine or cannot be judged: it is unset, it is a number or "saved", the
+// package family is not apt, or no installed kernel has a release that can be read
+// from its package name. The match is a text match, not a proof that the entry
+// exists: a kernel release is only checked to appear in the title.
+func grubDefaultKernelReleases(family PackageManager, grubDefault string, sets ...[]ResolvedPackage) []string {
+	gd := strings.TrimSpace(grubDefault)
+	if gd == "" || family != PackageManagerAPT || gd == "saved" || strings.Trim(gd, "0123456789>") == "" {
+		return nil
+	}
+	var releases []string
+	for _, img := range kernelImagesIn(sets...) {
+		rel := img
+		for _, prefix := range []string{"linux-image-unsigned-", "linux-image-", "linux-intel-image-"} {
+			if strings.HasPrefix(img, prefix) {
+				rel = strings.TrimPrefix(img, prefix)
+				break
+			}
+		}
+		if rel == img || rel == "" {
+			continue // not a linux-image-<release> name: the release cannot be read
+		}
+		if strings.Contains(gd, rel) {
+			return nil
+		}
+		releases = append(releases, rel)
+	}
+	return releases
 }

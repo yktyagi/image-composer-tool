@@ -785,7 +785,7 @@ func LocalUserPackages() ([]ospackage.PackageInfo, func(), error) {
 	for i, repo := range UserRepo {
 		repoPath := repo.Path
 		if repoPath == "<PATH>" || repoPath == "" {
-			if len(repo.Packages) == 0 {
+			if len(repo.Packages) == 0 && len(repo.Downloads) == 0 {
 				continue
 			}
 			// auto-create a temp dir when path is not specified but packages are
@@ -802,6 +802,10 @@ func LocalUserPackages() ([]ospackage.PackageInfo, func(), error) {
 			combinedCleanup()
 			log.Errorf("failed to prepare local DEB repository source path %s: %v", repoPath, err)
 			return nil, nil, fmt.Errorf("failed to prepare local DEB repository source path %s: %w", repoPath, err)
+		}
+		if err := PrepareLocalDownloads(repoPath, repo.Downloads); err != nil {
+			combinedCleanup()
+			return nil, nil, fmt.Errorf("failed to prepare the downloads of repository %q: %w", repo.Codename, err)
 		}
 
 		repoName := fmt.Sprintf("localrepo%d", i+1)

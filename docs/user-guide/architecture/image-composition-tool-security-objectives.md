@@ -141,3 +141,45 @@ review preflight downgrade actions and the resulting SBOM before deploying older
 vendor packages. This policy does not authorize package removal or bypass
 dependency integrity checks, bootloader protection, or the explicit
 kernel-replacement policy. RPM overlay builds are not supported end-to-end.
+
+## 9. ISO Overlay and Pinned Downloads
+
+An ISO overlay changes the package pool of an installer ISO and signs it again, so
+the installed system has to trust a key that the build made. The key is an ed25519
+key generated per build in a private GPG home under the system temporary
+directory. It signs the changed `Release` file once, its public half is written
+into the overlay layer as the `Signed-By` of `cdrom.sources`, and the private half
+is deleted when the build ends. No signing secret is stored, shared or configured.
+Anyone who has the ISO has the public key; nobody can sign for it afterwards.
+The original Canonical key is replaced in the layer, not removed from the ISO.
+
+Content that is not in an apt repository (`packageRepositories[].downloads` and
+`systemConfig.additionalFiles[].download`) is pinned by a required SHA-256. A
+mismatch fails the build and deletes the file. There is no option to skip
+certificate checks for these downloads; a private certificate authority is added
+for one download at a time with `caCert`. A bearer token is read from the
+environment variable named by `tokenEnv`, sent only as an `Authorization` header,
+and never appears in templates, logs or error messages, whose URLs are printed
+without their query string. The token and the custom headers go only to the host
+the download started at: a redirect to another host drops them, and a redirect to a
+URL that is not https is refused. Header names that carry credentials or framing
+(`Authorization`, `Host`, `Cookie`, `Content-Length`) cannot be set in `headers`.
+
+Archives are unpacked with each name confined under the destination: absolute
+paths, `..`, hard links, device nodes and links that leave the unpacked directory
+are refused, and the number of entries and the size of a file are capped. No entry is
+written through a link the archive created, and every link is resolved on disk after
+extraction, so a chain of links cannot lead out of the directory. The
+destination of an overlay additionalFiles entry, local or downloaded, is resolved
+with the root-confined resolver, which follows the image's own symlinks but cannot
+leave the image root.
+When the final component is itself a symlink (Ubuntu ships some firmware files that
+way), the file replaces the link and is never written through it, and
+only after its checksum has been verified; an archive is not unpacked through a link.
+
+The ISO overlay adds `dpkg-deb`, `mksquashfs` and `unsquashfs` to the shell
+allowlist (`gpg`, `gpgconf`, `xorriso`, `mount` and `umount` were already there).
+Mount points and overlayfs options are checked against a strict character set
+before they are used. The overlay makes the installed system trust only what the
+build put on the media, so review the template's `downloads` and repositories like
+any other source of code that runs as root on the target.

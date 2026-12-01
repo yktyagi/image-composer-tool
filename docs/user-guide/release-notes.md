@@ -6,6 +6,54 @@
 
 **New**:
 
+- **Added**: overlay preflight fails when `overlayPolicy.grubDefault` is a menu entry
+  title that mentions none of the kernels the build installs, instead of building an
+  image whose GRUB silently ignores it. Numeric values and `saved` are not checked,
+  and neither are rpm-based images.
+- **Added**: overlay mode can start from an **Ubuntu installer ISO** and write an
+  ISO. Set `baseline.source.format: iso` (with `target.imageType: iso`) and give the
+  ISO as `path` or `url`, with an optional `sha256` that is always verified. The
+  ISO's root filesystem layers are mounted read-only, the usual overlay steps run on
+  them, and what they change becomes one more squashfs layer. The requested packages
+  and their dependencies are added to the ISO's package pool, which the build signs
+  with a one-time key, and `install-sources.yaml`, `autoinstall.yaml` and
+  `md5sum.txt` are updated so the installer installs the kernel and packages offline
+  from the media. The output ISO keeps the original's hybrid boot setup (CD and USB)
+  and is written to `<image.name>-<version>.iso`, with the SBOM sidecars beside it.
+  `overlayPolicy.iso.layerName` names the added layer (default `ict`);
+  `overlayPolicy.iso.source` picks the installer source to build on (default: the
+  ISO's default source); the output ISO's installer offers only the overlay's own
+  source, since the ISO's other sources carry none of the overlay;
+  `overlayPolicy.replaceKernel` removes the stock kernel from the installed system.
+  Ubuntu only, validated on 26.04.1 desktop and live-server (the server installer
+  stays interactive, with the overlay's source preselected). `disk.maxSize` and
+  `replaceKernel.enableExtraModules` are rejected for an ISO. `allowDowngrade` is
+  supported: the downgraded packages are installed in the overlay layer, because
+  the installer cannot downgrade. The downgraded packages are not held, so a later
+  `apt upgrade` on an installed system with a network repository can undo the
+  downgrade; hold them yourself (`apt-mark hold`) if that matters. Before the ISO is written, a **Verify Package Pool**
+  stage simulates the installer's offline install of the pins in a scratch root, so a
+  package set that cannot be installed fails the build and names the packages.
+  `--inspect` is ignored with a warning. The build needs root and
+  `xorriso`, `mksquashfs`, `gpg` and `dpkg-deb`. See the
+  [ISO baselines](architecture/image-composer-tool-templates.md#iso-baselines) and
+  the [ADR](../architecture-decision-record/adr-overlay-iso.md).
+- **Added**: `packageRepositories[].downloads` supplies developmental packages that
+  are in no apt repository. Each entry is an https `.deb` (or an archive of `.deb`
+  files) with a required `sha256`, and optionally `tokenEnv` (a bearer token read from
+  the environment; run `sudo -E`), `headers` and `caCert` (one extra trusted CA for
+  that download). The files form a local repository, so dependency resolution, the
+  SBOM and, for an ISO overlay, the pool treat them like any other package. Deb
+  repositories only. See [`packageRepositories[].downloads`](architecture/image-composer-tool-templates.md#packagerepositoriesdownloads).
+- **Added**: overlay builds accept `systemConfig.additionalFiles[].download`, which
+  fetches a file at build time with the same `url`, `sha256`, `tokenEnv`, `headers`
+  and `caCert` fields. `unpack` (`path`, `stripComponents`) extracts a `.tar`,
+  `.tar.gz` or `.tgz` download into the directory `final`; names that leave the
+  destination, hard links, device nodes and links that point outside it fail the
+  build. The destination follows the image's own symlinks (`/lib` on Ubuntu) without
+  leaving the image root; local overlay `additionalFiles` entries now resolve their
+  destination the same way, so a template that writes to `/lib/...` works in overlay
+  mode as it does in raw mode. Create-mode builds reject `download`.
 - **Changed**: the unattended ISO templates under `image-templates/` (Ubuntu 24.04 and 26.04 EdgePack, EdgePack Server, EdgePack standard-only and minimal) now set `disk.selectionPolicy.requireEmpty: false`. The installer also considers disks that already have partitions, so a machine that already has an OS can be reinstalled without wiping the disk first. It still picks the largest non-removable disk, and **everything on the selected disk is erased without confirmation**. Set `requireEmpty: true` in your template to install only onto blank disks. The `image.version` of each of these templates is bumped.
 - **Added**: Ubuntu 26.04 is now a supported build host, alongside Ubuntu 24.04. The `Ubuntu 26.04 Host` workflow runs on every pull request and merge, plus weekly, on a 26.04 runner: it runs the host-sensitive unit tests and builds the minimal raw image of Ubuntu 26.04, Ubuntu 24.04, Debian 13 and eLxr 12. It was previously experimental and did not run on pull requests. `scripts/install-ict.sh` and the Debian package install test already cover 26.04.
 - **Added**: `scripts/install-ict.sh` installs the ICT Debian package and the host tools a build uses on Ubuntu and Debian. `--tag TAG` downloads the package and `SHA256SUMS` from the GitHub release of the tag and verifies the checksum before installing; `--deb FILE` installs a package you already have. `--tag` also accepts a package named `image-composer-tool_<version>_amd64.deb`, and `ICT_GITHUB_REPOSITORY=OWNER/REPO` downloads from another repository's release.

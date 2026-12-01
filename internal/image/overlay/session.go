@@ -684,12 +684,15 @@ func callWithRecover(label string, fn func() error) (err error) {
 // imageVersion derives the artifact version tag. The overlaid image fundamentally
 // carries the baseline's version, so the detected baseline VERSION_ID is preferred;
 // a template-specified image version overrides it, and "overlay" is the last resort.
-func (b *Builder) imageVersion() string {
-	if v := strings.TrimSpace(b.template.Image.Version); v != "" {
+func (b *Builder) imageVersion() string { return overlayImageVersion(b.template, b.info) }
+
+// overlayImageVersion is the version tag of an overlay artifact; see imageVersion.
+func overlayImageVersion(template *config.ImageTemplate, info *BaselineInfo) string {
+	if v := strings.TrimSpace(template.Image.Version); v != "" {
 		return v
 	}
-	if b.info != nil {
-		if v := strings.TrimSpace(b.info.Version); v != "" {
+	if info != nil {
+		if v := strings.TrimSpace(info.Version); v != "" {
 			return v
 		}
 	}
@@ -701,9 +704,11 @@ func (b *Builder) imageVersion() string {
 // missing entries). It drives the boot-regeneration force flag so such a file is
 // baked into the initramfs even when no boot-relevant package was installed.
 func (b *Builder) hasPreInitramfsAdditionalFiles() bool {
-	for _, f := range b.template.GetAdditionalFileInfo() {
-		if additionalFileStage(f) == config.AdditionalFileStagePreInitramfs {
-			return true
+	for _, files := range [][]config.AdditionalFileInfo{b.template.GetAdditionalFileInfo(), b.template.GetAdditionalFileDownloads()} {
+		for _, f := range files {
+			if additionalFileStage(f) == config.AdditionalFileStagePreInitramfs {
+				return true
+			}
 		}
 	}
 	return false
@@ -1167,43 +1172,55 @@ func emitOverlayArtifact(template *config.ImageTemplate, copyPath, version strin
 		return "", fmt.Errorf("overlay emit: failed to move %s to %s: %w", copyPath, finalPath, err)
 	}
 
-	if sbom != nil {
-		// The delta sidecar is a GUARANTEED artifact (always emitted), so a failure to
-		// write it fails the emit — otherwise a "successful" build would silently omit
-		// a documented output. Remove the just-moved image first so the failed emit
-		// leaves nothing partial in the output directory (emit returns "" on error, so
-		// the deferred cleanup cannot see this path).
-		deltaDst := filepath.Join(buildDir, base+overlayDeltaSBOMSuffix)
-		if serr := emitOverlaySBOMSidecar(sbom.deltaPath, deltaDst); serr != nil {
-			removeEmittedOutputs(finalPath, deltaDst)
-			return "", fmt.Errorf("overlay emit: failed to write the delta SBOM sidecar: %w", serr)
-		}
-		// The complete sidecar is emitted ONLY when it is a true base+delta union. When
-		// no base SBOM was available it degraded to exactly the delta, so a separate
-		// ".complete.spdx.json" would be byte-identical to the delta and its name would
-		// misleadingly imply a full inventory — skip it (and clear any stale sidecar a
-		// PRIOR build left at that deterministic path, so a rebuild without a base never
-		// ships an inventory describing the old image). The in-image /usr/share/sbom
-		// manifest is still written regardless.
-		completeDst := filepath.Join(buildDir, base+overlayCompleteSBOMSuffix)
-		if !sbom.completeIsDeltaOnly {
-			// The complete sidecar is documented as emitted whenever a base SBOM is
-			// available, so a write failure is fatal (like the delta): roll back the
-			// image and both sidecars rather than ship a build missing a promised
-			// artifact — or, worse, retaining a stale complete sidecar from an earlier
-			// build at the same deterministic path.
-			if serr := emitOverlaySBOMSidecar(sbom.completePath, completeDst); serr != nil {
-				removeEmittedOutputs(finalPath, deltaDst, completeDst)
-				return "", fmt.Errorf("overlay emit: failed to write the complete SBOM sidecar: %w", serr)
-			}
-		} else {
-			log.Infof("Overlay emit: no base SBOM was available, so the complete SBOM equals the delta; skipping the redundant %s sidecar", base+overlayCompleteSBOMSuffix)
-			// A rebuild of the same name/version that now has no base must not leave a
-			// stale complete sidecar from an earlier build claiming a full inventory.
-			removeStaleArtifact(completeDst)
-		}
+	if err := emitOverlaySBOMs(buildDir, base, finalPath, sbom); err != nil {
+		return "", err
 	}
 	return finalPath, nil
+}
+
+// emitOverlaySBOMs places the SBOM sidecars next to the emitted artifact at
+// finalPath, whose file name without extension is base. It rolls the artifact and
+// the sidecars back when a guaranteed sidecar cannot be written. A nil sbom emits
+// nothing.
+func emitOverlaySBOMs(buildDir, base, finalPath string, sbom *overlaySBOMArtifacts) error {
+	if sbom == nil {
+		return nil
+	}
+	// The delta sidecar is a GUARANTEED artifact (always emitted), so a failure to
+	// write it fails the emit — otherwise a "successful" build would silently omit
+	// a documented output. Remove the just-moved image first so the failed emit
+	// leaves nothing partial in the output directory (emit returns "" on error, so
+	// the deferred cleanup cannot see this path).
+	deltaDst := filepath.Join(buildDir, base+overlayDeltaSBOMSuffix)
+	if serr := emitOverlaySBOMSidecar(sbom.deltaPath, deltaDst); serr != nil {
+		removeEmittedOutputs(finalPath, deltaDst)
+		return fmt.Errorf("overlay emit: failed to write the delta SBOM sidecar: %w", serr)
+	}
+	// The complete sidecar is emitted ONLY when it is a true base+delta union. When
+	// no base SBOM was available it degraded to exactly the delta, so a separate
+	// ".complete.spdx.json" would be byte-identical to the delta and its name would
+	// misleadingly imply a full inventory — skip it (and clear any stale sidecar a
+	// PRIOR build left at that deterministic path, so a rebuild without a base never
+	// ships an inventory describing the old image). The in-image /usr/share/sbom
+	// manifest is still written regardless.
+	completeDst := filepath.Join(buildDir, base+overlayCompleteSBOMSuffix)
+	if !sbom.completeIsDeltaOnly {
+		// The complete sidecar is documented as emitted whenever a base SBOM is
+		// available, so a write failure is fatal (like the delta): roll back the
+		// image and both sidecars rather than ship a build missing a promised
+		// artifact — or, worse, retaining a stale complete sidecar from an earlier
+		// build at the same deterministic path.
+		if serr := emitOverlaySBOMSidecar(sbom.completePath, completeDst); serr != nil {
+			removeEmittedOutputs(finalPath, deltaDst, completeDst)
+			return fmt.Errorf("overlay emit: failed to write the complete SBOM sidecar: %w", serr)
+		}
+	} else {
+		log.Infof("Overlay emit: no base SBOM was available, so the complete SBOM equals the delta; skipping the redundant %s sidecar", base+overlayCompleteSBOMSuffix)
+		// A rebuild of the same name/version that now has no base must not leave a
+		// stale complete sidecar from an earlier build claiming a full inventory.
+		removeStaleArtifact(completeDst)
+	}
+	return nil
 }
 
 // removeEmittedOutputs deletes a set of just-written output paths on the emit
@@ -1241,7 +1258,7 @@ func removeEmittedArtifacts(rawPath string, template *config.ImageTemplate) {
 	dir := filepath.Dir(rawPath)
 	base := strings.TrimSuffix(filepath.Base(rawPath), filepath.Ext(rawPath)) // "<name>-<version>"
 	suffixes := []string{
-		".raw", ".qcow2", ".vhd", ".vhdx", ".vmdk", ".vdi",
+		".raw", ".iso", ".qcow2", ".vhd", ".vhdx", ".vmdk", ".vdi",
 		overlayDeltaSBOMSuffix, overlayCompleteSBOMSuffix, overlayInspectReportSuffix,
 	}
 	// Add each configured artifact's format and, when compressed, its

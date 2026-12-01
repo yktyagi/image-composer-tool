@@ -76,11 +76,15 @@ type PackageRepository struct {
 	Path               string   `yaml:"path,omitempty"`               // Local directory path for file-based repositories
 	Packages           []string `yaml:"packages,omitempty"`           // Files to copy/download into Path for local repositories (HTTPS URLs or local file paths)
 	InsecureSkipVerify bool     `yaml:"insecureSkipVerify,omitempty"` // Skip TLS certificate verification for packages URL downloads (insecure, use with caution)
-	PKey               string   `yaml:"pkey"`                         // Public GPG key URL for verification
-	PKeys              []string `yaml:"pkeys,omitempty"`              // Multiple public GPG key URLs for verification
-	Component          string   `yaml:"component,omitempty"`          // Repository component (e.g., "main", "restricted")
-	Priority           int      `yaml:"priority,omitempty"`           // Repository priority (higher numbers = higher priority)
-	AllowPackages      []string `yaml:"allowPackages,omitempty"`      // Optional: specific packages to include from this repo (pinning)
+	// Downloads are developmental package files that are in no apt repository: each is
+	// fetched over https, checked against its pinned sha256 and added to this entry's
+	// local repository. Unlike "packages" entries they can carry a token and headers.
+	Downloads     []PackageDownload `yaml:"downloads,omitempty"`
+	PKey          string            `yaml:"pkey"`                    // Public GPG key URL for verification
+	PKeys         []string          `yaml:"pkeys,omitempty"`         // Multiple public GPG key URLs for verification
+	Component     string            `yaml:"component,omitempty"`     // Repository component (e.g., "main", "restricted")
+	Priority      int               `yaml:"priority,omitempty"`      // Repository priority (higher numbers = higher priority)
+	AllowPackages []string          `yaml:"allowPackages,omitempty"` // Optional: specific packages to include from this repo (pinning)
 
 	// The OEP Installer integration sets these for the repositories it
 	// imports: ICT writes the repository's sources list, keyring, and
@@ -134,6 +138,18 @@ const (
 	BaselineFormatQcow2 = "qcow2"
 	BaselineFormatVHD   = "vhd"
 	BaselineFormatVHDX  = "vhdx"
+	// BaselineFormatISO is an installer ISO baseline. It is not converted to RAW:
+	// the ISO's layered root filesystem is overlaid in place and an installer ISO
+	// is emitted, so it requires target.imageType "iso".
+	BaselineFormatISO = "iso"
+
+	// OverlayISOPackageModePool adds the overlay packages to the ISO's package
+	// pool, a signed apt repository on the media, and installs them from there when
+	// the installer runs. It is the only ISO package mode.
+	OverlayISOPackageModePool = "pool"
+	// OverlayISODefaultLayerName is the default suffix of the delta layer that an
+	// ISO overlay adds to the installer's root filesystem stack.
+	OverlayISODefaultLayerName = "ict"
 
 	OverlayPackageOpAdditiveOnly = "additive-only"
 	// OverlayPackageOpAdditiveAndUpgrade permits, in addition to adding new
@@ -161,6 +177,12 @@ type BaselineSource struct {
 	Path   string `yaml:"path,omitempty"`
 	URL    string `yaml:"url,omitempty"`
 	Format string `yaml:"format,omitempty"`
+
+	// SHA256 is the expected SHA-256 (64 hex characters) of the baseline file. It is
+	// verified after a download and before a local file is used, and is only
+	// supported for the "iso" format, whose images are large vendor downloads that
+	// publish checksums. A mismatch fails the build.
+	SHA256 string `yaml:"sha256,omitempty"`
 
 	// SBOMPath is an optional local filesystem path to an externally-supplied
 	// SPDX SBOM describing the baseline image. When set and readable, the overlay
@@ -221,6 +243,10 @@ type OverlayPolicy struct {
 
 	AllowDowngrade bool `yaml:"allowDowngrade,omitempty"`
 
+	// ISO configures an installer-ISO overlay (baseline.source.format "iso"). It
+	// is optional there and rejected for every other baseline format.
+	ISO *OverlayISO `yaml:"iso,omitempty"`
+
 	// AllowUpgrade gates whether preflight permits upgrading a baseline package
 	// to a newer version. It is intentionally
 	// NOT a YAML field (the schema rejects it via additionalProperties:false);
@@ -263,6 +289,26 @@ type ReplaceKernel struct {
 	// never fed into the resolver or the package manager, only surfaced for
 	// reporting (e.g. the compose API summary).
 	Version string `yaml:"version,omitempty"`
+}
+
+// OverlayISO configures how an installer-ISO overlay is assembled (see
+// OverlayPolicy.ISO). Every field is optional.
+type OverlayISO struct {
+	// PackageMode selects how the overlay's packages reach the installed system.
+	// "pool" (the default and only mode) adds the packages and their dependencies
+	// to the ISO's package pool and installs them from there at install time.
+	PackageMode string `yaml:"packageMode,omitempty"`
+
+	// LayerName is the suffix of the delta layer added on top of the installer's
+	// root filesystem stack (default "ict"). The installer derives the stack from
+	// the dots in a layer's file name, so the name must not contain a dot.
+	LayerName string `yaml:"layerName,omitempty"`
+
+	// Source is the id of the installer source the overlay is built on, as listed
+	// in the ISO's install-sources.yaml (for example "ubuntu-desktop" for the full
+	// desktop instead of "ubuntu-desktop-minimal"). Empty means the ISO's default
+	// source. The output ISO offers only the overlay's source.
+	Source string `yaml:"source,omitempty"`
 }
 
 // TemplateMetadata is the AI-searchable discovery block most curated templates
@@ -488,6 +534,9 @@ type AdditionalFileInfo struct {
 	// boot/initramfs regeneration so the generator can consume it. Ignored by
 	// create-mode builds, which have a single file-copy step.
 	Stage string `yaml:"stage,omitempty"`
+	// Download fetches the file at build time instead of reading Local from the
+	// host. Overlay builds only; see AdditionalFileDownload.
+	Download *AdditionalFileDownload `yaml:"download,omitempty"`
 
 	// replacedOnCommandLine marks an entry whose host file was replaced with
 	// --replace-additional-file, so generation that would later overwrite the
@@ -613,6 +662,10 @@ func parseYAMLTemplate(data []byte, validateFull bool) (*ImageTemplate, error) {
 	}
 
 	if err := template.validateBaseline(); err != nil {
+		return nil, err
+	}
+
+	if err := template.validateAdditionalFileDownloads(); err != nil {
 		return nil, err
 	}
 
@@ -931,6 +984,9 @@ func (t *ImageTemplate) GetAdditionalFileInfo() []AdditionalFileInfo {
 	}
 
 	for i := range t.SystemConfig.AdditionalFiles {
+		if t.SystemConfig.AdditionalFiles[i].Download != nil {
+			continue // fetched at build time; see GetAdditionalFileDownloads
+		}
 		if t.SystemConfig.AdditionalFiles[i].Local == "" || t.SystemConfig.AdditionalFiles[i].Final == "" {
 			log.Warnf("Ignoring additional file entry with empty local or final path: %+v",
 				t.SystemConfig.AdditionalFiles[i])
@@ -1537,8 +1593,14 @@ func (pr *PackageRepository) ValidatePackageRepository() error {
 		}
 	}
 
-	if pr.URL == "" && pr.Path == "" && len(pr.Packages) == 0 {
-		return fmt.Errorf("repository '%s': either 'url', 'path', or 'packages' must be provided", pr.Codename)
+	for _, d := range pr.Downloads {
+		if err := d.Validate(fmt.Sprintf("repository '%s'", pr.Codename)); err != nil {
+			return err
+		}
+	}
+
+	if pr.URL == "" && pr.Path == "" && len(pr.Packages) == 0 && len(pr.Downloads) == 0 {
+		return fmt.Errorf("repository '%s': either 'url', 'path', 'packages' or 'downloads' must be provided", pr.Codename)
 	}
 	if pr.URL != "" && pr.Path != "" {
 		return fmt.Errorf("repository '%s': cannot specify both 'url' and 'path', choose one", pr.Codename)
@@ -1662,10 +1724,15 @@ func (t *ImageTemplate) validateBaseline() error {
 		switch format {
 		case BaselineFormatRaw, BaselineFormatQcow2, BaselineFormatVHD, BaselineFormatVHDX:
 			// supported; non-raw formats are converted to RAW before loop-attach.
+		case BaselineFormatISO:
+			// supported; the ISO is overlaid in place and an ISO is emitted.
 		default:
 			return fmt.Errorf("baseline.source.format %q not supported in this release: "+
-				"must be one of %q, %q, %q, %q. Support for additional formats is tracked in the overlay backlog",
-				format, BaselineFormatRaw, BaselineFormatQcow2, BaselineFormatVHD, BaselineFormatVHDX)
+				"must be one of %q, %q, %q, %q, %q. Support for additional formats is tracked in the overlay backlog",
+				format, BaselineFormatRaw, BaselineFormatQcow2, BaselineFormatVHD, BaselineFormatVHDX, BaselineFormatISO)
+		}
+		if err := t.validateISOOverlay(format); err != nil {
+			return err
 		}
 		if t.OverlayPolicy != nil {
 			if err := t.OverlayPolicy.validate(); err != nil {
@@ -1680,6 +1747,103 @@ func (t *ImageTemplate) validateBaseline() error {
 			BaselineModeCreate, BaselineModeOverlay, t.Baseline.Mode)
 	}
 	return nil
+}
+
+var (
+	sha256HexPattern    = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	isoLayerNamePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,31}$`)
+	isoSourceIDPattern  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
+)
+
+// IsISOOverlay reports whether the template overlays an installer ISO baseline.
+func (t *ImageTemplate) IsISOOverlay() bool {
+	return t.IsOverlayMode() && t.Baseline.Source != nil &&
+		strings.EqualFold(strings.TrimSpace(t.Baseline.Source.Format), BaselineFormatISO)
+}
+
+// validateISOOverlay checks the rules that tie an installer-ISO baseline to the
+// rest of the template. An ISO baseline emits an ISO and an ISO is only emitted
+// from an ISO baseline: a disk image cannot be turned into an installer here.
+// format is the baseline format with its default applied.
+func (t *ImageTemplate) validateISOOverlay(format string) error {
+	isISO := format == BaselineFormatISO
+	if !isISO {
+		if t.Target.ImageType == "iso" {
+			return fmt.Errorf("target.imageType %q with baseline.mode %q requires baseline.source.format %q",
+				t.Target.ImageType, BaselineModeOverlay, BaselineFormatISO)
+		}
+		if t.OverlayPolicy != nil && t.OverlayPolicy.ISO != nil {
+			return fmt.Errorf("overlayPolicy.iso requires baseline.source.format %q", BaselineFormatISO)
+		}
+		return nil
+	}
+	if t.Target.ImageType != "iso" {
+		return fmt.Errorf("baseline.source.format %q requires target.imageType %q (got %q)",
+			BaselineFormatISO, "iso", t.Target.ImageType)
+	}
+	if t.Target.OS != "ubuntu" {
+		return fmt.Errorf("baseline.source.format %q is only supported for target.os %q (got %q)",
+			BaselineFormatISO, "ubuntu", t.Target.OS)
+	}
+	if strings.TrimSpace(t.Disk.MaxSize) != "" {
+		return fmt.Errorf("disk.maxSize is not supported when baseline.source.format is %q: an installer ISO has no disk to grow",
+			BaselineFormatISO)
+	}
+	if t.OverlayPolicy == nil {
+		return nil
+	}
+	if rk := t.OverlayPolicy.ReplaceKernel; rk != nil && strings.TrimSpace(rk.EnableExtraModules) != "" {
+		return fmt.Errorf("overlayPolicy.replaceKernel.enableExtraModules is not supported when baseline.source.format is %q: "+
+			"the installer builds the initramfs of the installed system, not the overlay", BaselineFormatISO)
+	}
+	return t.OverlayPolicy.ISO.validate()
+}
+
+// validate checks an overlayPolicy.iso block and applies its defaults. A nil
+// block is valid and means all defaults.
+func (o *OverlayISO) validate() error {
+	if o == nil {
+		return nil
+	}
+	o.PackageMode = strings.ToLower(strings.TrimSpace(o.PackageMode))
+	if o.PackageMode == "" {
+		o.PackageMode = OverlayISOPackageModePool
+	}
+	if o.PackageMode != OverlayISOPackageModePool {
+		return fmt.Errorf("overlayPolicy.iso.packageMode must be %q (got %q)", OverlayISOPackageModePool, o.PackageMode)
+	}
+	o.LayerName = strings.TrimSpace(o.LayerName)
+	if o.LayerName == "" {
+		o.LayerName = OverlayISODefaultLayerName
+	}
+	if !isoLayerNamePattern.MatchString(o.LayerName) {
+		return fmt.Errorf("overlayPolicy.iso.layerName %q must be 1-32 lowercase letters, digits or hyphens and start with a letter or digit (no dots: the installer reads dots in a layer name as stack levels)",
+			o.LayerName)
+	}
+	o.Source = strings.TrimSpace(o.Source)
+	if o.Source != "" && !isoSourceIDPattern.MatchString(o.Source) {
+		return fmt.Errorf("overlayPolicy.iso.source %q must be the id of an installer source: letters, digits, dots, underscores and hyphens, starting with a letter or digit, at most 64 characters",
+			o.Source)
+	}
+	return nil
+}
+
+// ISOSource returns the installer source an ISO overlay is built on, or "" for the
+// ISO's default source.
+func (t *ImageTemplate) ISOSource() string {
+	if t.OverlayPolicy != nil && t.OverlayPolicy.ISO != nil {
+		return t.OverlayPolicy.ISO.Source
+	}
+	return ""
+}
+
+// ISOLayerName returns the delta layer suffix of an ISO overlay, with the default
+// applied when the template sets none.
+func (t *ImageTemplate) ISOLayerName() string {
+	if t.OverlayPolicy != nil && t.OverlayPolicy.ISO != nil && t.OverlayPolicy.ISO.LayerName != "" {
+		return t.OverlayPolicy.ISO.LayerName
+	}
+	return OverlayISODefaultLayerName
 }
 
 // validateOverlaySystemConfig rejects systemConfig sections that an overlay build
@@ -1870,6 +2034,18 @@ func (s *BaselineSource) Validate() error {
 	// normalizes programmatically-built templates, which reach ingestion via
 	// Validate() without passing through schema validation.
 	s.Format = strings.ToLower(strings.TrimSpace(s.Format))
+
+	// The checksum is only wired up for ISO baselines. Reject it elsewhere rather
+	// than accept a value that is then silently never checked.
+	s.SHA256 = strings.ToLower(strings.TrimSpace(s.SHA256))
+	if s.SHA256 != "" {
+		if s.Format != BaselineFormatISO {
+			return fmt.Errorf("baseline.source.sha256 is only supported when format is %q", BaselineFormatISO)
+		}
+		if !sha256HexPattern.MatchString(s.SHA256) {
+			return fmt.Errorf("baseline.source.sha256 must be 64 hexadecimal characters")
+		}
+	}
 
 	// Normalize the optional external base-SBOM path and persist it. It is a local
 	// file path only (a URI scheme is rejected); existence is intentionally NOT
