@@ -98,6 +98,54 @@ func TestOverlayPolicyAllowDowngrade(t *testing.T) {
 	}
 }
 
+func TestOverlayPolicyAllowKernelUpgrade(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name    string
+		policy  string
+		want    bool
+		wantErr bool
+	}{
+		{"default", `{}`, false, false},
+		{"upgrade default", `{"packageOperation":"additive-and-upgrade"}`, false, false},
+		{"opt in", `{"packageOperation":"additive-and-upgrade","allowKernelUpgrade":true}`, true, false},
+		{"explicit false", `{"packageOperation":"additive-only","allowKernelUpgrade":false}`, false, false},
+		{"missing operation", `{"allowKernelUpgrade":true}`, true, true},
+		{"additive only", `{"packageOperation":"additive-only","allowKernelUpgrade":true}`, true, true},
+		{"wrong type", `{"packageOperation":"additive-and-upgrade","allowKernelUpgrade":"true"}`, false, true},
+	}
+	for _, entry := range cases {
+		t.Run(entry.name, func(t *testing.T) {
+			t.Parallel()
+			document := fmt.Sprintf(`{"image":{"name":"ub","version":"1"},
+				"target":{"os":"ubuntu","dist":"ubuntu26","arch":"x86_64","imageType":"raw"},
+				"baseline":{"mode":"overlay","source":{"path":"/tmp/u.raw"}},"overlayPolicy":%s}`, entry.policy)
+			if err := validate.ValidateUserTemplateJSON([]byte(document)); (err != nil) != entry.wantErr {
+				t.Fatalf("schema(%s) = %v, wantErr %v", entry.policy, err, entry.wantErr)
+			}
+			var policy OverlayPolicy
+			err := yaml.Unmarshal([]byte(entry.policy), &policy)
+			if err == nil {
+				err = policy.validate()
+			}
+			if (err != nil) != entry.wantErr {
+				t.Fatalf("validate(%s) = %v, wantErr %v", entry.policy, err, entry.wantErr)
+			}
+			if entry.wantErr {
+				return
+			}
+			encoded, err := yaml.Marshal(policy)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var decoded OverlayPolicy
+			if err := yaml.Unmarshal(encoded, &decoded); err != nil || decoded.AllowKernelUpgrade != entry.want {
+				t.Fatalf("round trip = %+v, %v; want allowKernelUpgrade %v", decoded, err, entry.want)
+			}
+		})
+	}
+}
+
 func TestValidateBaseline(t *testing.T) {
 	tests := []struct {
 		name          string

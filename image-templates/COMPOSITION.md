@@ -243,7 +243,9 @@ Rules the loader enforces:
 - The bootloader binary and ESP are always left alone. The kernel is left alone
   too, unless `overlayPolicy.replaceKernel` is set — that swaps the kernel
   (install the new one, remove the baseline kernel family) and regenerates the
-  GRUB config to boot it. See the templates reference for details, and
+  GRUB config to boot it — or `overlayPolicy.allowKernelUpgrade` is set, which
+  upgrades an installed kernel package in place (e.g. a weekly vendor kernel
+  refresh) and regenerates GRUB. See the templates reference for details, and
   `ubuntu24/ubuntu24-x86_64-overlay-replace-kernel-raw.yml` for an example.
 
 **Overlay changes the package rule.** Normally packages are a union; in overlay
