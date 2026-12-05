@@ -345,6 +345,12 @@ func Preflight(info *BaselineInfo, baseline []BaselinePackage, plan *ResolutionP
 		return nil, fmt.Errorf("overlay preflight: overlayPolicy.replaceKernel is set but the baseline "+
 			"bootloader is %q, not grub2; kernel replacement is only supported on GRUB2 baselines", info.Bootloader)
 	}
+	// An in-place kernel upgrade relies on the same GRUB regeneration, so it is
+	// gated on a GRUB2 baseline for the same reason.
+	if effectivePolicy.AllowKernelUpgrade && info.Bootloader != "grub2" {
+		return nil, fmt.Errorf("overlay preflight: overlayPolicy.allowKernelUpgrade is set but the baseline "+
+			"bootloader is %q, not grub2; in-place kernel upgrades are only supported on GRUB2 baselines", info.Bootloader)
+	}
 
 	// The simulate step is an optional validation aid; its failure must not mask
 	// the authoritative two-slice decision, so a simulate error is logged and the
@@ -1449,8 +1455,11 @@ func violatedRule(a PlannedAction, policy config.OverlayPolicy) (string, bool) {
 	// the initramfs, not the bootloader's menu entries for a changed kernel. The
 	// sole exception is a removal sanctioned by overlayPolicy.replaceKernel (a full
 	// swap), where the GRUB config IS regenerated for the new kernel — that removal
-	// carries KernelReplacement and is permitted here.
-	if a.Kernel && a.Type != ActionAdd && !a.KernelReplacement {
+	// carries KernelReplacement and is permitted here. overlayPolicy.allowKernelUpgrade
+	// additionally permits an in-place UPGRADE (never a removal or downgrade) of an
+	// installed kernel image; it then falls through to the normal upgrade gate.
+	kernelUpgradeAllowed := a.Type == ActionUpgrade && policy.AllowKernelUpgrade
+	if a.Kernel && a.Type != ActionAdd && !a.KernelReplacement && !kernelUpgradeAllowed {
 		return ruleKernelImmutable, true
 	}
 

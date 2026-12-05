@@ -105,11 +105,29 @@ type installerBackend interface {
 // InstallOverlayPackages is unit-testable for both families. Tests override them.
 var (
 	selectInstallerBackend = selectInstaller
-	mountSysfs             = mount.MountSysfs
-	umountSysfs            = mount.UmountSysfs
+	mountSysfs             = skipOnHostRoot(mount.MountSysfs)
+	umountSysfs            = skipOnHostRoot(mount.UmountSysfs)
 	bindMountArtifacts     = mount.MountPath
 	umountArtifacts        = mount.UmountAndDeletePath
 )
+
+// isHostRoot reports whether rootMount is the running system's root, as it is
+// when `apply` targets the live host instead of a mounted baseline image.
+func isHostRoot(rootMount string) bool {
+	return filepath.Clean(rootMount) == shell.HostPath
+}
+
+// skipOnHostRoot wraps a pseudo-filesystem mount/unmount so it is a no-op on the
+// host root: /proc, /sys and /dev are already live there, and unmounting them from
+// "/" would tear down the running system's own pseudo-filesystems.
+func skipOnHostRoot(fn func(string) error) func(string) error {
+	return func(rootMount string) error {
+		if isHostRoot(rootMount) {
+			return nil
+		}
+		return fn(rootMount)
+	}
+}
 
 // InstallOverlayPackages installs the approved overlay packages into the mounted
 // baseline chroot using the prepared artifacts from the resolution plan's cache.

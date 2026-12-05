@@ -116,6 +116,9 @@ func RunOverlayConfigurations(template *config.ImageTemplate, rootMount string) 
 // writing there would modify the delivered image. The whole helper is best-effort:
 // every failure is logged and swallowed.
 func seedChrootDNS(rootMount string) {
+	if isHostRoot(rootMount) {
+		return // the running system already has its own working resolver
+	}
 	content, err := os.ReadFile(hostResolvConf) // follows a host symlink to the real file
 	if err != nil {
 		log.Debugf("Overlay configure: skipping DNS seed (cannot read host %s: %v)", hostResolvConf, err)

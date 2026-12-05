@@ -130,11 +130,10 @@ func MergeConfigurations(userTemplate, defaultTemplate *ImageTemplate) (*ImageTe
 		log.Debugf("User baseline config overrides default (mode=%s)", userTemplate.Baseline.Mode)
 	}
 
-	// OverlayPolicy is a top-level peer to baseline; carry the user override
-	// so it is not dropped by the struct copy above.
-	if userTemplate.OverlayPolicy != nil {
-		mergedTemplate.OverlayPolicy = userTemplate.OverlayPolicy
-	}
+	// OverlayPolicy is a top-level peer to baseline. Merge it per field so an
+	// `extends` child (e.g. a per-platform template) can set only its kernel
+	// cmdline / GRUB default and still inherit the common packageOperation.
+	mergedTemplate.OverlayPolicy = mergeOverlayPolicy(defaultTemplate.OverlayPolicy, userTemplate.OverlayPolicy)
 
 	// Disk configuration - user override if provided
 	if !isEmptyDiskConfig(userTemplate.Disk) {
@@ -712,6 +711,46 @@ func mergeKernelConfig(defaultKernel, userKernel KernelConfig) KernelConfig {
 	// Note: name and uki fields come from defaults and are preserved
 
 	return merged
+}
+
+// mergeOverlayPolicy merges an overlayPolicy per field: a non-empty child string
+// or non-nil replaceKernel overrides the parent's, and an opt-in boolean is taken
+// from the child only when the child's YAML set that key, so a per-platform child
+// inherits the common opt-ins yet can still switch one off explicitly.
+// AllowUpgrade is derived by validate() on the merged result, not merged.
+func mergeOverlayPolicy(parent, child *OverlayPolicy) *OverlayPolicy {
+	if child == nil {
+		return parent
+	}
+	if parent == nil {
+		return child
+	}
+	merged := *parent
+	if child.PackageOperation != "" {
+		merged.PackageOperation = child.PackageOperation
+	}
+	if child.ConflictPolicy != "" {
+		merged.ConflictPolicy = child.ConflictPolicy
+	}
+	if child.KernelCmdline != "" {
+		merged.KernelCmdline = child.KernelCmdline
+	}
+	if child.GrubDefault != "" {
+		merged.GrubDefault = child.GrubDefault
+	}
+	if child.ReplaceKernel != nil {
+		merged.ReplaceKernel = child.ReplaceKernel
+	}
+	if child.allowDowngradeSet {
+		merged.AllowDowngrade, merged.allowDowngradeSet = child.AllowDowngrade, true
+	}
+	if child.allowPackageRemovalSet {
+		merged.AllowPackageRemoval, merged.allowPackageRemovalSet = child.AllowPackageRemoval, true
+	}
+	if child.allowKernelUpgradeSet {
+		merged.AllowKernelUpgrade, merged.allowKernelUpgradeSet = child.AllowKernelUpgrade, true
+	}
+	return &merged
 }
 
 func mergePackageRepositories(defaultRepos, userRepos []PackageRepository) []PackageRepository {

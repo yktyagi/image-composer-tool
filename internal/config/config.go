@@ -221,6 +221,22 @@ type OverlayPolicy struct {
 
 	AllowDowngrade bool `yaml:"allowDowngrade,omitempty"`
 
+	// AllowKernelUpgrade permits upgrading an already-installed kernel image package
+	// in place to a newer version of the same package name (e.g. a weekly
+	// linux-image-<x>-intel refresh), matching an `apt-get install <kernel>=<ver>`
+	// platform script. The GRUB config is regenerated afterwards, so it is only
+	// supported on a GRUB2 baseline and requires packageOperation
+	// "additive-and-upgrade". Kernel removal stays blocked; see ReplaceKernel for a
+	// full kernel swap.
+	AllowKernelUpgrade bool `yaml:"allowKernelUpgrade,omitempty"`
+
+	// The *Set flags record which opt-in booleans this layer's YAML spelled out, so
+	// an `extends` child inherits a parent's opt-in unless it sets the key itself
+	// (a bool alone cannot tell "unset" from "false"). Set by UnmarshalYAML.
+	allowDowngradeSet      bool
+	allowPackageRemovalSet bool
+	allowKernelUpgradeSet  bool
+
 	// AllowUpgrade gates whether preflight permits upgrading a baseline package
 	// to a newer version. It is intentionally
 	// NOT a YAML field (the schema rejects it via additionalProperties:false);
@@ -317,7 +333,12 @@ type ImageTemplate struct {
 	// driven by the CLI --inspect/--no-inspect flags (default on) rather than YAML,
 	// so it is excluded from serialization. Consumed by the overlay postprocess
 	// inspection stage.
-	InspectEnabled       bool `yaml:"-"`
+	InspectEnabled bool `yaml:"-"`
+	// ApplyToHost makes an overlay-mode template apply to the running system (the
+	// host root "/") instead of a baseline image. It is set only by the `apply`
+	// subcommand, never from YAML, so the same template drives both `build` and
+	// `apply`; baseline.source and disk sizing are ignored when it is set.
+	ApplyToHost          bool `yaml:"-"`
 	pureBuildStart       time.Time
 	pureBuildDuration    time.Duration
 	downloadPkgsStart    time.Time
@@ -1449,6 +1470,23 @@ func (t *ImageTemplate) GetRepositoryByCodename(codename string) *PackageReposit
 	return nil
 }
 
+// UnmarshalYAML implements yaml.Unmarshaler to record which opt-in booleans the
+// overlayPolicy section spelled out, so `extends` merging can inherit the rest.
+func (p *OverlayPolicy) UnmarshalYAML(unmarshal func(interface{}) error) error {
+	type alias OverlayPolicy
+	if err := unmarshal((*alias)(p)); err != nil {
+		return err
+	}
+	var keys map[string]interface{}
+	if err := unmarshal(&keys); err != nil {
+		return err
+	}
+	_, p.allowDowngradeSet = keys["allowDowngrade"]
+	_, p.allowPackageRemovalSet = keys["allowPackageRemoval"]
+	_, p.allowKernelUpgradeSet = keys["allowKernelUpgrade"]
+	return nil
+}
+
 // UnmarshalYAML implements yaml.Unmarshaler to track if immutability section was provided
 func (i *ImmutabilityConfig) UnmarshalYAML(unmarshal func(interface{}) error) error {
 	// Use a type alias to avoid infinite recursion
@@ -1633,16 +1671,18 @@ func (t *ImageTemplate) validateBaseline() error {
 		if t.Baseline != nil && t.Baseline.Source != nil {
 			return fmt.Errorf("baseline: source must not be set when mode is %q", BaselineModeCreate)
 		}
-		if t.OverlayPolicy != nil {
-			return fmt.Errorf("overlayPolicy must not be set when baseline.mode is %q", BaselineModeCreate)
-		}
 		// A template with `extends` set may be inheriting `baseline.mode: overlay`
 		// from a parent layer without redeclaring it here, so this layer's own
 		// (defaulted) create-mode determination is not yet authoritative — defer
-		// the disk.maxSize rejection to the final, folded template instead of
-		// rejecting a valid overlay child mid-chain (see LoadAndMergeTemplate,
-		// which re-validates both the overlay and create-mode merge results).
-		if strings.TrimSpace(t.Disk.MaxSize) != "" && strings.TrimSpace(t.Extends) == "" {
+		// the overlayPolicy and disk.maxSize rejections to the final, folded
+		// template instead of rejecting a valid overlay child mid-chain (see
+		// LoadAndMergeTemplate, which re-validates both the overlay and create-mode
+		// merge results).
+		inheritsMode := strings.TrimSpace(t.Extends) != ""
+		if t.OverlayPolicy != nil && !inheritsMode {
+			return fmt.Errorf("overlayPolicy must not be set when baseline.mode is %q", BaselineModeCreate)
+		}
+		if strings.TrimSpace(t.Disk.MaxSize) != "" && !inheritsMode {
 			return fmt.Errorf("disk.maxSize is only supported when baseline.mode is %q", BaselineModeOverlay)
 		}
 	case BaselineModeOverlay:
@@ -1955,6 +1995,10 @@ func (p *OverlayPolicy) validate() error {
 	}
 	if p.AllowDowngrade && op != OverlayPackageOpAdditiveAndUpgrade {
 		return fmt.Errorf("overlayPolicy.allowDowngrade requires packageOperation %q (got %q)",
+			OverlayPackageOpAdditiveAndUpgrade, op)
+	}
+	if p.AllowKernelUpgrade && op != OverlayPackageOpAdditiveAndUpgrade {
+		return fmt.Errorf("overlayPolicy.allowKernelUpgrade requires packageOperation %q (got %q)",
 			OverlayPackageOpAdditiveAndUpgrade, op)
 	}
 	// Package removal is a strictly more invasive operation than an in-place

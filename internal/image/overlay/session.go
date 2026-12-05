@@ -17,6 +17,7 @@ import (
 	"github.com/open-edge-platform/image-composer-tool/internal/ospackage"
 	"github.com/open-edge-platform/image-composer-tool/internal/utils/display"
 	"github.com/open-edge-platform/image-composer-tool/internal/utils/security"
+	"github.com/open-edge-platform/image-composer-tool/internal/utils/shell"
 	"github.com/open-edge-platform/image-composer-tool/internal/utils/system"
 )
 
@@ -173,7 +174,12 @@ func (b *Builder) Preprocess() (err error) {
 	}()
 
 	var baseline []BaselinePackage
-	if err := b.timeStage("Acquire & Mount Baseline", func() error {
+	if b.template.ApplyToHost {
+		// `apply`: the running system is the baseline, so there is no image to copy,
+		// attach or mount, and nothing for cleanup to release.
+		log.Infof("Overlay apply: using the running system (%s) as the baseline", shell.HostPath)
+		b.layout = &Layout{RootMount: shell.HostPath}
+	} else if err := b.timeStage("Acquire & Mount Baseline", func() error {
 		ctx, aerr := builderAcquire(b.ingestor)
 		if aerr != nil {
 			return fmt.Errorf("overlay preprocess: failed to acquire baseline: %w", aerr)
@@ -271,13 +277,16 @@ func (b *Builder) Build() error {
 	// device" before the resize could ever make room. The root filesystem is
 	// mounted (resize2fs/xfs_growfs both grow online) and the loop device is
 	// already attached from Preprocess, so growing here is safe.
-	if err := b.timeStage("Resize", func() error {
-		if rerr := builderResizeFn(b.template, b.ctx, b.layout, b.plan); rerr != nil {
-			return fmt.Errorf("overlay build: resize failed: %w", rerr)
+	// The running system's disk is never resized by `apply`.
+	if !b.template.ApplyToHost {
+		if err := b.timeStage("Resize", func() error {
+			if rerr := builderResizeFn(b.template, b.ctx, b.layout, b.plan); rerr != nil {
+				return fmt.Errorf("overlay build: resize failed: %w", rerr)
+			}
+			return nil
+		}); err != nil {
+			return err
 		}
-		return nil
-	}); err != nil {
-		return err
 	}
 
 	var installed *InstallResult
@@ -506,6 +515,14 @@ func (b *Builder) Postprocess(buildErr error) (err error) {
 		return nil
 	}); err != nil {
 		return err
+	}
+
+	// `apply` changed the running system in place: there is no image to emit,
+	// inspect or convert. The complete SBOM is now at /usr/share/sbom on the host.
+	if b.template.ApplyToHost {
+		PrintPackageStats(ComputePackageStats(b.baseline, b.plan, b.report))
+		log.Infof("Overlay apply complete: reboot to activate any kernel, initramfs or GRUB changes")
+		return nil
 	}
 
 	// Release the mounts and loop device before emitting the artifact: the final
