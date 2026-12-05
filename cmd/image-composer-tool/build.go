@@ -245,25 +245,7 @@ func executeBuild(cmd *cobra.Command, args []string) error {
 	// registered, so running it would just repeat that idempotent work — skip
 	// it. coord.Run itself is idempotent, so pairing this with PostProcess's
 	// own CleanupChrootEnv on the cancel path is safe: the second call no-ops.
-	defer func() {
-		if parentCtx.Err() == nil {
-			return // normal-return path — structured unwind already reaped everything
-		}
-		log := logger.Logger()
-		log.Warnf("build cancelled by signal (%v), running backstop cleanup", parentCtx.Err())
-		residual := coord.Run(context.Background())
-		if len(residual) == 0 {
-			log.Infof("cleanup complete")
-			return
-		}
-		log.Errorf("residual cleanup issues (%d):", len(residual))
-		for _, item := range residual {
-			log.Errorf("  - %s", item)
-		}
-		log.Warnf("some resources may still be held; consider running "+
-			"'mount | grep %s' and 'losetup -l' to identify leftovers",
-			workspaceDirForResidualHint())
-	}()
+	defer runSignalBackstop(parentCtx, coord, "build")
 
 	var buildErr error
 	log := logger.Logger()
@@ -365,18 +347,7 @@ post:
 		// legitimately take far longer than postProcessCleanupBudget — capping it
 		// there would SIGTERM the compressor mid-stream and fail an otherwise
 		// successful build.
-		var postErr error
-		if parentCtx.Err() != nil {
-			postCtx, postCancel := context.WithTimeout(context.Background(), postProcessCleanupBudget)
-			restorePostShell := shell.SetContext(postCtx)
-			restorePostRun := runctx.SetContext(postCtx)
-			postErr = p.PostProcess(template, buildErr)
-			restorePostRun()
-			restorePostShell()
-			postCancel()
-		} else {
-			postErr = p.PostProcess(template, buildErr)
-		}
+		postErr := postProcess(parentCtx, p, template, buildErr)
 		// Some providers' PostProcess (azl, emt, rcd) return the exact buildErr value
 		// they were handed back to the caller once cleanup succeeded. Relabelling that
 		// as "post-processing failed" would misattribute the original build failure to
@@ -454,14 +425,8 @@ post:
 		//
 		// config.TempDir() returns the configured temp dir (default ./tmp) as-is, or the
 		// system temp dir when temp_dir is left empty; ChownDirTreeToSudoUser refuses the
-		// latter, so an empty temp_dir safely no-ops rather than chowning /tmp. Resolve to
-		// an absolute path for that guard to apply.
-		tempDirPath, err := filepath.Abs(config.TempDir())
-		if err != nil {
-			log.Warnf("skipping temp ownership restore: resolving temp directory: %v", err)
-		} else if err := system.ChownDirTreeToSudoUser(tempDirPath); err != nil {
-			log.Warnf("could not fully restore temp directory ownership to invoking user: %v", err)
-		}
+		// latter, so an empty temp_dir safely no-ops rather than chowning /tmp.
+		restoreTempDirOwnership()
 
 		log.Info("image build completed successfully")
 		template.MarkBuildFinished()

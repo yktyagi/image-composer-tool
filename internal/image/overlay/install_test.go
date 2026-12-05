@@ -1615,7 +1615,7 @@ func TestInstallCommandsTerminateOptions(t *testing.T) {
 	}{
 		{
 			name: "dpkg install",
-			want: "dpkg -i --auto-deconfigure -- ",
+			want: "dpkg -i --auto-deconfigure --force-confdef --force-confold -- ",
 			run:  func(shell.Executor) { _ = (&debInstallerBackend{}).install(req) },
 		},
 		{
@@ -1671,7 +1671,8 @@ func TestInstallerDowngradeCommands(t *testing.T) {
 		{name: "rpm upgrade", upgrade: true, want: "rpm -U -v -- "},
 		{name: "rpm downgrade", downgrade: true, want: "rpm -U --oldpackage -v -- "},
 		{name: "rpm mixed", upgrade: true, downgrade: true, want: "rpm -U --oldpackage -v -- "},
-		{name: "deb downgrade", downgrade: true, deb: true, want: "dpkg -i --auto-deconfigure -- "},
+		{name: "deb downgrade", downgrade: true, deb: true,
+			want: "dpkg -i --auto-deconfigure --force-confdef --force-confold -- "},
 	}
 	for _, entry := range tests {
 		t.Run(entry.name, func(t *testing.T) {
@@ -1740,13 +1741,13 @@ func TestDebInstallSucceedsFirstPass(t *testing.T) {
 	if len(cap.cmds) != 2 {
 		t.Fatalf("expected one bounded install and final configure, got %v", cap.cmds)
 	}
-	if !strings.HasPrefix(cap.cmds[0], "dpkg -i --auto-deconfigure -- ") {
+	if !strings.HasPrefix(cap.cmds[0], "dpkg -i --auto-deconfigure --force-confdef --force-confold -- ") {
 		t.Errorf("install command wrong: %q", cap.cmds[0])
 	}
 	if !strings.Contains(cap.cmds[0], "vim-runtime_9.deb") || !strings.Contains(cap.cmds[0], "vim-tiny_9.deb") {
 		t.Errorf("bounded install command missing artifacts: %q", cap.cmds[0])
 	}
-	if cap.cmds[1] != "dpkg --configure -a --auto-deconfigure" {
+	if cap.cmds[1] != "dpkg --configure -a --auto-deconfigure --force-confdef --force-confold" {
 		t.Errorf("final configure command wrong: %q", cap.cmds[1])
 	}
 }
@@ -1807,7 +1808,7 @@ func TestDebInstallRetriesOnlyFailedBatch(t *testing.T) {
 	if len(sc.cmds) != wantCommands {
 		t.Fatalf("commands = %d, want %d: %v", len(sc.cmds), wantCommands, sc.cmds)
 	}
-	if sc.cmds[len(chunks)] != "dpkg --configure -a --auto-deconfigure" {
+	if sc.cmds[len(chunks)] != "dpkg --configure -a --auto-deconfigure --force-confdef --force-confold" {
 		t.Errorf("missing configure after first batch pass: %q", sc.cmds[len(chunks)])
 	}
 	if !strings.Contains(sc.cmds[len(chunks)+1], chunks[0][0]) || strings.Contains(sc.cmds[len(chunks)+1], chunks[len(chunks)-1][len(chunks[len(chunks)-1])-1]) {
@@ -1843,10 +1844,10 @@ func TestDebInstallRetriesForPreDepends(t *testing.T) {
 	if len(sc.cmds) != 4 {
 		t.Fatalf("expected install, configure, retry, configure; got %d: %v", len(sc.cmds), sc.cmds)
 	}
-	if !strings.HasPrefix(sc.cmds[0], "dpkg -i --auto-deconfigure -- ") {
+	if !strings.HasPrefix(sc.cmds[0], "dpkg -i --auto-deconfigure --force-confdef --force-confold -- ") {
 		t.Errorf("cmd[0] not the first install pass: %q", sc.cmds[0])
 	}
-	if sc.cmds[1] != "dpkg --configure -a --auto-deconfigure" || !strings.Contains(sc.cmds[2], "gawk_5.deb") || sc.cmds[3] != "dpkg --configure -a --auto-deconfigure" {
+	if sc.cmds[1] != "dpkg --configure -a --auto-deconfigure --force-confdef --force-confold" || !strings.Contains(sc.cmds[2], "gawk_5.deb") || sc.cmds[3] != "dpkg --configure -a --auto-deconfigure --force-confdef --force-confold" {
 		t.Errorf("commands should configure then retry the batch: %v", sc.cmds)
 	}
 }
@@ -1880,7 +1881,7 @@ func TestDebInstallConfiguresAfterOrderedArtifacts(t *testing.T) {
 	if !strings.Contains(sc.cmds[2], "gawk_5.deb") {
 		t.Errorf("cmd[2] not the retried batch: %q", sc.cmds[2])
 	}
-	if sc.cmds[3] != "dpkg --configure -a --auto-deconfigure" {
+	if sc.cmds[3] != "dpkg --configure -a --auto-deconfigure --force-confdef --force-confold" {
 		t.Errorf("cmd[3] not the final configure: %q", sc.cmds[3])
 	}
 }

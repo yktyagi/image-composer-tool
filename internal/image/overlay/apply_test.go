@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/open-edge-platform/image-composer-tool/internal/config"
@@ -300,5 +301,93 @@ func TestGenerateOverlaySBOM_ApplyToHostNeedsBaseSBOM(t *testing.T) {
 		if copied == applyToHost {
 			t.Errorf("applyToHost=%v: SBOM written = %v, want %v", applyToHost, copied, !applyToHost)
 		}
+	}
+}
+
+// pendingInstaller is a fakeInstaller that also reports packages the system has
+// not finished configuring.
+type pendingInstaller struct {
+	*fakeInstaller
+	pending string
+	checked []string
+}
+
+func (p *pendingInstaller) rejectPendingConfiguration(rootMount string) error {
+	p.checked = append(p.checked, rootMount)
+	if p.pending != "" {
+		return errors.New(p.pending)
+	}
+	return nil
+}
+
+func TestInstallOverlayPackages_PendingConfigurationOnHostRoot(t *testing.T) {
+	tests := []struct {
+		name        string
+		root        string
+		pending     string
+		wantErr     bool
+		wantChecked int
+	}{
+		{name: "running system with unfinished packages", root: "/", pending: "unconfigured", wantErr: true, wantChecked: 1},
+		{name: "running system, nothing pending", root: "/", wantChecked: 1},
+		{name: "mounted baseline is not checked", root: "/mnt/root", pending: "unconfigured"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := writeArtifacts(t, t.TempDir(), "curl_8.deb")
+			plan := &ResolutionPlan{
+				Requested:   []string{"curl"},
+				DownloadDir: dir,
+				ToInstall:   []ResolvedPackage{{Name: "curl", Version: "8", Arch: "amd64", URL: "https://r/curl_8.deb"}},
+			}
+			backend := &pendingInstaller{fakeInstaller: &fakeInstaller{fam: PackageManagerAPT}, pending: tt.pending}
+			var err error
+			withStubbedInstall(t, backend, &installHarness{}, func() {
+				_, err = InstallOverlayPackages(aptInfo(), tt.root, plan, passedReport())
+			})
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("err = %v, wantErr %v", err, tt.wantErr)
+			}
+			if len(backend.checked) != tt.wantChecked {
+				t.Errorf("pending-configuration checks = %v, want %d", backend.checked, tt.wantChecked)
+			}
+			if tt.wantErr && (backend.installCalls != 0 || backend.removeCalls != 0) {
+				t.Errorf("installs/removals = %d/%d, want none after the rejection", backend.installCalls, backend.removeCalls)
+			}
+		})
+	}
+}
+
+func TestDebRejectPendingConfiguration(t *testing.T) {
+	tests := []struct {
+		name    string
+		out     string
+		err     error
+		wantErr string
+	}{
+		{name: "clean", out: ""},
+		{name: "unconfigured packages", out: "The following packages have been unpacked but not yet configured:\n foo\n",
+			wantErr: "not finished installing"},
+		{name: "audit cannot run", out: "bash: dpkg: command not found", err: errors.New("exit status 127"),
+			wantErr: "checking for unfinished"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			stub := &stubExecutor{out: tt.out, err: tt.err}
+			stubShell(t, stub)
+			err := (&debInstallerBackend{}).rejectPendingConfiguration("/")
+			if tt.wantErr == "" && err != nil || tt.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tt.wantErr)) {
+				t.Fatalf("err = %v, want %q", err, tt.wantErr)
+			}
+			if stub.cmd != "dpkg --audit" || stub.chroot != "/" {
+				t.Errorf("ran %q in %q, want dpkg --audit in /", stub.cmd, stub.chroot)
+			}
+			if tt.wantErr == "not finished installing" && !strings.Contains(err.Error(), "foo") {
+				t.Errorf("error should show dpkg's list of packages: %v", err)
+			}
+			if tt.err != nil && strings.Contains(err.Error(), "dpkg --configure") {
+				t.Errorf("a failed audit must not advise finishing packages: %v", err)
+			}
+		})
 	}
 }

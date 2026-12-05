@@ -173,6 +173,7 @@ The tool supports building custom images for:
 
 	// Add all subcommands
 	rootCmd.AddCommand(createBuildCommand())
+	rootCmd.AddCommand(createApplyCommand())
 	rootCmd.AddCommand(createValidateCommand())
 	rootCmd.AddCommand(createServeCommand())
 	rootCmd.AddCommand(createVersionCommand())
