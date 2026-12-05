@@ -122,15 +122,19 @@ func sleepCtx(ctx context.Context, d time.Duration) error {
 }
 
 var (
-	aptLockRetryAttempts = 20
-	aptLockRetryDelay    = 3 * time.Second
+	packageManagerLockRetryAttempts = 20
+	packageManagerLockRetryDelay    = 3 * time.Second
 )
 
-var aptLockErrorMarkers = []string{
+var packageManagerLockErrorMarkers = []string{
 	"could not get lock",
 	"unable to lock directory",
 	"unable to acquire the dpkg frontend lock",
 	"is another process using it",
+	// dpkg's own wording, e.g. while unattended-upgrades runs on a live system.
+	"frontend lock was locked by another process",
+	"status database is locked by another process",
+	"database lock was locked by another process",
 }
 
 var commandMap = map[string][]string{
@@ -769,10 +773,28 @@ func (d *DefaultExecutor) ExecCmdSilent(cmdStr string, sudo bool, chrootPath str
 		return "", fmt.Errorf("failed to get full command string: %w", err)
 	}
 
-	cmd := exec.CommandContext(ctxOrBackground(), "bash", "-c", fullCmdStr)
-	applyExecAttrs(cmd)
-	output, err := cmd.CombinedOutput()
-	return string(output), err
+	return d.execCmdSilentWithRetry(cmdStr, fullCmdStr)
+}
+
+// execCmdSilentWithRetry runs the command and, when a package manager reports a
+// lock held by another process, retries it like ExecCmd does. Its output is never
+// logged: the retry warning names the command only.
+func (d *DefaultExecutor) execCmdSilentWithRetry(cmdStr, fullCmdStr string) (string, error) {
+	ctx := ctxOrBackground()
+	for attempt := 1; ; attempt++ {
+		cmd := exec.CommandContext(ctx, "bash", "-c", fullCmdStr)
+		applyExecAttrs(cmd)
+		output, err := cmd.CombinedOutput()
+		outputStr := string(output)
+		if err == nil || attempt >= packageManagerLockRetryAttempts ||
+			!shouldRetryPackageManagerLock(cmdStr, outputStr, err) {
+			return outputStr, err
+		}
+		logPackageManagerRetry(cmdStr, attempt, "")
+		if sleepErr := sleepCtx(ctx, packageManagerLockRetryDelay); sleepErr != nil {
+			return outputStr, fmt.Errorf("execution cancelled during retry backoff: %w", sleepErr)
+		}
+	}
 }
 
 // ExecCmdWithStream executes a command and streams its output
@@ -785,8 +807,8 @@ func (d *DefaultExecutor) ExecCmdWithStream(cmdStr string, sudo bool, chrootPath
 	return d.execCmdWithStreamRetry(cmdStr, fullCmdStr)
 }
 
-func shouldRetryAptLock(cmdStr, output string, err error) bool {
-	if err == nil || aptLockRetryAttempts <= 1 {
+func shouldRetryPackageManagerLock(cmdStr, output string, err error) bool {
+	if err == nil || packageManagerLockRetryAttempts <= 1 {
 		return false
 	}
 
@@ -796,12 +818,12 @@ func shouldRetryAptLock(cmdStr, output string, err error) bool {
 	}
 
 	cmdName := fields[0]
-	if cmdName != "apt" && cmdName != "apt-get" {
+	if cmdName != "apt" && cmdName != "apt-get" && cmdName != "dpkg" {
 		return false
 	}
 
 	lowerOutput := strings.ToLower(output)
-	for _, marker := range aptLockErrorMarkers {
+	for _, marker := range packageManagerLockErrorMarkers {
 		if strings.Contains(lowerOutput, marker) {
 			return true
 		}
@@ -810,19 +832,31 @@ func shouldRetryAptLock(cmdStr, output string, err error) bool {
 	return false
 }
 
-func logAptRetry(attempt int, output string) {
+// retryCommandName returns only the executable of cmdStr. Arguments can carry
+// credentials (a proxy URL with a password, for example), so they stay out of
+// the retry warnings.
+func retryCommandName(cmdStr string) string {
+	if fields := strings.Fields(cmdStr); len(fields) > 0 {
+		return fields[0]
+	}
+	return cmdStr
+}
+
+func logPackageManagerRetry(cmdStr string, attempt int, output string) {
+	name := retryCommandName(cmdStr)
 	trimmedOutput := strings.TrimSpace(output)
 	if trimmedOutput == "" {
-		log.Warnf("APT command hit a lock on attempt %d/%d; retrying in %s", attempt, aptLockRetryAttempts, aptLockRetryDelay)
+		log.Warnf("Package manager command %q hit a lock on attempt %d/%d; retrying in %s",
+			name, attempt, packageManagerLockRetryAttempts, packageManagerLockRetryDelay)
 		return
 	}
-	log.Warnf("APT command hit a lock on attempt %d/%d; retrying in %s: %s",
-		attempt, aptLockRetryAttempts, aptLockRetryDelay, trimmedOutput)
+	log.Warnf("Package manager command %q hit a lock on attempt %d/%d; retrying in %s: %s",
+		name, attempt, packageManagerLockRetryAttempts, packageManagerLockRetryDelay, trimmedOutput)
 }
 
 func (d *DefaultExecutor) execCmdWithRetry(cmdStr, fullCmdStr string) (string, error) {
 	ctx := ctxOrBackground()
-	for attempt := 1; attempt <= aptLockRetryAttempts; attempt++ {
+	for attempt := 1; attempt <= packageManagerLockRetryAttempts; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return "", fmt.Errorf("execution cancelled before attempt %d: %w", attempt, err)
 		}
@@ -830,11 +864,11 @@ func (d *DefaultExecutor) execCmdWithRetry(cmdStr, fullCmdStr string) (string, e
 		if err == nil {
 			return outputStr, nil
 		}
-		if !shouldRetryAptLock(cmdStr, outputStr, err) || attempt == aptLockRetryAttempts {
+		if !shouldRetryPackageManagerLock(cmdStr, outputStr, err) || attempt == packageManagerLockRetryAttempts {
 			return outputStr, err
 		}
-		logAptRetry(attempt, outputStr)
-		if sleepErr := sleepCtx(ctx, aptLockRetryDelay); sleepErr != nil {
+		logPackageManagerRetry(cmdStr, attempt, outputStr)
+		if sleepErr := sleepCtx(ctx, packageManagerLockRetryDelay); sleepErr != nil {
 			return outputStr, fmt.Errorf("execution cancelled during retry backoff: %w", sleepErr)
 		}
 	}
@@ -864,7 +898,7 @@ func (d *DefaultExecutor) execCmdOnce(fullCmdStr string) (string, error) {
 
 func (d *DefaultExecutor) execCmdWithStreamRetry(cmdStr, fullCmdStr string) (string, error) {
 	ctx := ctxOrBackground()
-	for attempt := 1; attempt <= aptLockRetryAttempts; attempt++ {
+	for attempt := 1; attempt <= packageManagerLockRetryAttempts; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return "", fmt.Errorf("execution cancelled before attempt %d: %w", attempt, err)
 		}
@@ -872,11 +906,11 @@ func (d *DefaultExecutor) execCmdWithStreamRetry(cmdStr, fullCmdStr string) (str
 		if err == nil {
 			return outputStr, nil
 		}
-		if !shouldRetryAptLock(cmdStr, outputStr, err) || attempt == aptLockRetryAttempts {
+		if !shouldRetryPackageManagerLock(cmdStr, outputStr, err) || attempt == packageManagerLockRetryAttempts {
 			return outputStr, err
 		}
-		logAptRetry(attempt, outputStr)
-		if sleepErr := sleepCtx(ctx, aptLockRetryDelay); sleepErr != nil {
+		logPackageManagerRetry(cmdStr, attempt, outputStr)
+		if sleepErr := sleepCtx(ctx, packageManagerLockRetryDelay); sleepErr != nil {
 			return outputStr, fmt.Errorf("execution cancelled during retry backoff: %w", sleepErr)
 		}
 	}

@@ -1,7 +1,10 @@
 package overlay
 
 import (
+	"errors"
+	"github.com/open-edge-platform/image-composer-tool/internal/utils/shell"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -199,5 +202,153 @@ func TestRunOverlayUsers_FailsWhenUserExistsInBaseline(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "opsadmin") {
 		t.Errorf("error should name the conflicting user, got: %v", err)
+	}
+}
+
+// On the running system a requested user that a package created during the
+// install is left unchanged, not a failure and not re-created.
+func TestRunOverlayUsers_ApplyToHostLeavesExistingUsers(t *testing.T) {
+	origMount, origUmount, origCreate := mountSysfs, umountSysfs, createUsersFn
+	defer func() { mountSysfs, umountSysfs, createUsersFn = origMount, origUmount, origCreate }()
+	mountSysfs = func(string) error { return nil }
+	umountSysfs = func(string) error { return nil }
+	var created []string
+	createUsersFn = func(_ string, tmpl *config.ImageTemplate) error {
+		for _, u := range tmpl.GetUsers() {
+			created = append(created, u.Name)
+		}
+		return nil
+	}
+
+	stubHostAccounts(t)
+	root := writeBaselinePasswd(t, "root", "svc")
+	tmpl := usersTemplate("svc", "deploy")
+	tmpl.ApplyToHost = true
+	if err := RunOverlayUsers(tmpl, root); err != nil {
+		t.Fatalf("RunOverlayUsers: %v", err)
+	}
+	if len(created) != 1 || created[0] != "deploy" {
+		t.Errorf("created %v, want only deploy", created)
+	}
+
+	created = nil
+	only := usersTemplate("svc")
+	only.ApplyToHost = true
+	if err := RunOverlayUsers(only, root); err != nil || len(created) != 0 {
+		t.Errorf("err = %v, created %v; want a no-op when every user exists", err, created)
+	}
+}
+
+// A failed creation on the running system tells the operator what a rerun will
+// not do, since it leaves an account that exists unchanged.
+func TestRunOverlayUsers_ApplyToHostFailureNamesTheCleanup(t *testing.T) {
+	origMount, origUmount, origCreate := mountSysfs, umountSysfs, createUsersFn
+	defer func() { mountSysfs, umountSysfs, createUsersFn = origMount, origUmount, origCreate }()
+	mountSysfs = func(string) error { return nil }
+	umountSysfs = func(string) error { return nil }
+	createUsersFn = func(string, *config.ImageTemplate) error { return errors.New("keys failed") }
+
+	stubHostAccounts(t)
+	for _, onHost := range []bool{true, false} {
+		tmpl := usersTemplate("deploy")
+		tmpl.ApplyToHost = onHost
+		err := RunOverlayUsers(tmpl, writeBaselinePasswd(t, "root"))
+		if err == nil || !strings.Contains(err.Error(), "keys failed") {
+			t.Fatalf("ApplyToHost=%v: err = %v, want the creation failure", onHost, err)
+		}
+		if got := strings.Contains(err.Error(), "userdel"); got != onHost {
+			t.Errorf("ApplyToHost=%v: mentions userdel = %v: %v", onHost, got, err)
+		}
+	}
+}
+
+// stubHostAccounts replaces the system account lookup: the named accounts exist
+// (as if from a directory service) and everything else does not.
+func stubHostAccounts(t *testing.T, known ...string) {
+	t.Helper()
+	orig := hostAccountLookup
+	t.Cleanup(func() { hostAccountLookup = orig })
+	hostAccountLookup = func(name string) (bool, error) {
+		for _, k := range known {
+			if k == name {
+				return true, nil
+			}
+		}
+		return false, nil
+	}
+}
+
+// On the running system an account that only a directory service provides is
+// left unchanged too, and a lookup that fails is reported, not read as "missing".
+func TestRunOverlayUsers_ApplyToHostSkipsDirectoryServiceAccounts(t *testing.T) {
+	origMount, origUmount, origCreate := mountSysfs, umountSysfs, createUsersFn
+	defer func() { mountSysfs, umountSysfs, createUsersFn = origMount, origUmount, origCreate }()
+	mountSysfs = func(string) error { return nil }
+	umountSysfs = func(string) error { return nil }
+	var created []string
+	createUsersFn = func(_ string, tmpl *config.ImageTemplate) error {
+		for _, u := range tmpl.GetUsers() {
+			created = append(created, u.Name)
+		}
+		return nil
+	}
+	stubHostAccounts(t, "ldapuser")
+
+	tmpl := usersTemplate("ldapuser", "deploy")
+	tmpl.ApplyToHost = true
+	if err := RunOverlayUsers(tmpl, writeBaselinePasswd(t, "root")); err != nil {
+		t.Fatalf("RunOverlayUsers: %v", err)
+	}
+	if len(created) != 1 || created[0] != "deploy" {
+		t.Errorf("created %v, want only deploy", created)
+	}
+
+	orig := hostAccountLookup
+	t.Cleanup(func() { hostAccountLookup = orig })
+	hostAccountLookup = func(string) (bool, error) { return false, errors.New("lookup failed") }
+	failing := usersTemplate("deploy")
+	failing.ApplyToHost = true
+	if err := RunOverlayUsers(failing, writeBaselinePasswd(t, "root")); err == nil ||
+		!strings.Contains(err.Error(), "lookup failed") {
+		t.Errorf("err = %v, want the lookup failure", err)
+	}
+}
+
+func TestLookupHostAccount_DigitsAreNotLookedUpAsUIDs(t *testing.T) {
+	original := shell.Default
+	defer func() { shell.Default = original }()
+	// A mock that finds everything: if getent were asked for "0" it would find root.
+	shell.Default = shell.NewMockExecutor([]shell.MockCommand{{Pattern: "getent", Output: "root:x:0:0\n"}})
+	if found, err := lookupHostAccount("0"); found || err != nil {
+		t.Errorf("lookupHostAccount(\"0\") = %v, %v; want not found without asking getent", found, err)
+	}
+	if found, err := lookupHostAccount("root"); !found || err != nil {
+		t.Errorf("lookupHostAccount(\"root\") = %v, %v; want found", found, err)
+	}
+}
+
+func TestLookupHostAccount_SeparatesMissingFromFailed(t *testing.T) {
+	original := shell.Default
+	defer func() { shell.Default = original }()
+	exitWith := func(code string) error { return exec.Command("sh", "-c", "exit "+code).Run() }
+	tests := []struct {
+		name      string
+		err       error
+		wantFound bool
+		wantErr   bool
+	}{
+		{name: "found", err: nil, wantFound: true},
+		{name: "not found (exit 2)", err: exitWith("2")},
+		{name: "enumeration unsupported (exit 3)", err: exitWith("3"), wantErr: true},
+		{name: "not an exit status", err: errors.New("no getent"), wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			shell.Default = shell.NewMockExecutor([]shell.MockCommand{{Pattern: "getent", Error: tt.err}})
+			found, err := lookupHostAccount("someone")
+			if found != tt.wantFound || (err != nil) != tt.wantErr {
+				t.Errorf("found = %v, err = %v; want found %v, err %v", found, err, tt.wantFound, tt.wantErr)
+			}
+		})
 	}
 }

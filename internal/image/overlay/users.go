@@ -1,12 +1,15 @@
 package overlay
 
 import (
+	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"strings"
 
 	"github.com/open-edge-platform/image-composer-tool/internal/config"
 	"github.com/open-edge-platform/image-composer-tool/internal/image/imageos"
+	"github.com/open-edge-platform/image-composer-tool/internal/utils/shell"
 )
 
 // baselinePasswdPath is the in-image path to the account database read to detect
@@ -28,6 +31,10 @@ var createUsersFn = imageos.CreateUsers
 // It reads the baseline's /etc/passwd through resolveInRoot so a symlinked passwd
 // stays confined to rootMount and cannot escape onto the host filesystem, mirroring
 // how readOSRelease reads os-release. A template declaring no users is a no-op.
+//
+// When template.ApplyToHost is set, users that already exist at rootMount are
+// instead removed from template.SystemConfig.Users (and logged), so only the
+// missing ones are validated and created.
 func ValidateOverlayUsers(template *config.ImageTemplate, rootMount string) error {
 	if template == nil {
 		return fmt.Errorf("overlay users: template cannot be nil")
@@ -40,12 +47,77 @@ func ValidateOverlayUsers(template *config.ImageTemplate, rootMount string) erro
 		return fmt.Errorf("overlay users: baseline root mount path cannot be empty")
 	}
 
+	// `apply` targets the running system, which may already carry the accounts a
+	// previous apply of the same template created. Leave those unchanged instead of
+	// rejecting the re-run; only the remaining users are validated and created.
+	if template.ApplyToHost {
+		if err := dropExistingUsers(template, rootMount); err != nil {
+			return err
+		}
+		if users = template.GetUsers(); len(users) == 0 {
+			return nil
+		}
+	}
+
 	if err := assertNoBaselineUserConflicts(users, rootMount); err != nil {
 		return err
 	}
 
 	log.Infof("Overlay users: %d requested user(s) validated against baseline; no conflicts", len(users))
 	return nil
+}
+
+// dropExistingUsers removes from the template every requested user that already
+// exists at rootMount, logging each one as left unchanged.
+func dropExistingUsers(template *config.ImageTemplate, rootMount string) error {
+	existing, err := readBaselineUsernames(rootMount)
+	if err != nil {
+		return fmt.Errorf("overlay users: failed to read account database: %w", err)
+	}
+	var keep []config.UserConfig
+	for _, u := range template.SystemConfig.Users {
+		name := strings.TrimSpace(u.Name)
+		_, inPasswd := existing[name]
+		known := inPasswd
+		if !known {
+			// Accounts from a directory service (LDAP, NIS) are not in /etc/passwd but
+			// useradd still sees them, so ask the system's account lookup too.
+			if known, err = hostAccountLookup(name); err != nil {
+				return fmt.Errorf("overlay users: looking up account %q: %w", name, err)
+			}
+		}
+		if known {
+			log.Warnf("Overlay users: %q already exists on this system; leaving it unchanged "+
+				"(its password, groups and SSH keys are not updated)", name)
+			continue
+		}
+		keep = append(keep, u)
+	}
+	template.SystemConfig.Users = keep
+	return nil
+}
+
+// hostAccountLookup reports whether the running system knows an account of that
+// name through any of its account sources. Tests replace it.
+var hostAccountLookup = lookupHostAccount
+
+// lookupHostAccount runs getent: it exits 2 when the name is not found, which is
+// a missing account; any other failure is a failed lookup, not a missing account.
+func lookupHostAccount(name string) (bool, error) {
+	// getent reads an all-digit key as a UID (`getent passwd 0` finds root), not as
+	// a name, so such a name cannot be looked up this way; useradd decides on it.
+	if strings.Trim(name, "0123456789") == "" {
+		return false, nil
+	}
+	_, err := shell.ExecCmdSilent("getent passwd "+shell.QuoteArg(name), false, shell.HostPath, nil)
+	if err == nil {
+		return true, nil
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) && exitErr.ExitCode() == 2 {
+		return false, nil
+	}
+	return false, err
 }
 
 // assertNoBaselineUserConflicts returns an error naming every requested user that
@@ -139,6 +211,19 @@ func RunOverlayUsers(template *config.ImageTemplate, rootMount string) (err erro
 		return fmt.Errorf("overlay users: baseline root mount path cannot be empty")
 	}
 
+	// On the running system an account that already exists is left unchanged, as in
+	// Preprocess, including one a package maintainer script created during the
+	// install: failing here would abort after the packages have changed.
+	if template.ApplyToHost {
+		if err = dropExistingUsers(template, rootMount); err != nil {
+			return err
+		}
+		if len(template.GetUsers()) == 0 {
+			log.Debug("Overlay users: every requested user already exists; nothing to create")
+			return nil
+		}
+	}
+
 	// Authoritative conflict gate, evaluated against the post-install baseline so a
 	// package-created account with a requested name fails instead of being modified.
 	if err = assertNoBaselineUserConflicts(template.GetUsers(), rootMount); err != nil {
@@ -163,6 +248,13 @@ func RunOverlayUsers(template *config.ImageTemplate, rootMount string) (err erro
 	}()
 
 	if cerr := createUsersFn(rootMount, template); cerr != nil {
+		if template.ApplyToHost {
+			// The next run leaves an account that exists alone, so one that was created
+			// but not given its keys or sudo access would stay that way.
+			return fmt.Errorf("overlay users: user creation failed: %w; an account created before the failure "+
+				"may be incomplete, and a rerun leaves an existing account unchanged, so remove it (userdel) "+
+				"before running apply again", cerr)
+		}
 		return fmt.Errorf("overlay users: user creation failed: %w", cerr)
 	}
 

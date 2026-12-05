@@ -89,7 +89,16 @@ func RunOverlayAdditionalFiles(template *config.ImageTemplate, rootMount string,
 		if err := assertNoSymlinkInChrootPath(rootMount, fileInfo.Final); err != nil {
 			return fmt.Errorf("overlay additional files: unsafe destination %q: %w", fileInfo.Final, err)
 		}
-		if err := copyAdditionalFileFn(fileInfo.Local, dstFile, "-p", true); err != nil {
+		// -p keeps the metadata a baseline image's files carry. On the running system
+		// the source's owner is only whoever owns the template files (or the SSH user
+		// that deploy unpacked them as), and giving that owner a system file would make a
+		// sudoers fragment unusable and a config file writable by them, so the copy keeps
+		// mode and timestamps and the file is owned by the user the copy runs as, root.
+		preserve := "-p"
+		if template.ApplyToHost {
+			preserve = "--preserve=mode,timestamps"
+		}
+		if err := copyAdditionalFileFn(fileInfo.Local, dstFile, preserve, true); err != nil {
 			return fmt.Errorf("overlay additional files: failed to copy %s to %s: %w", fileInfo.Local, fileInfo.Final, err)
 		}
 		log.Debugf("Overlay additional files: copied %s -> %s", fileInfo.Local, dstFile)
