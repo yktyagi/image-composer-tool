@@ -230,6 +230,13 @@ type OverlayPolicy struct {
 	// full kernel swap.
 	AllowKernelUpgrade bool `yaml:"allowKernelUpgrade,omitempty"`
 
+	// The *Set flags record which opt-in booleans this layer's YAML spelled out, so
+	// an `extends` child inherits a parent's opt-in unless it sets the key itself
+	// (a bool alone cannot tell "unset" from "false"). Set by UnmarshalYAML.
+	allowDowngradeSet      bool
+	allowPackageRemovalSet bool
+	allowKernelUpgradeSet  bool
+
 	// AllowUpgrade gates whether preflight permits upgrading a baseline package
 	// to a newer version. It is intentionally
 	// NOT a YAML field (the schema rejects it via additionalProperties:false);
@@ -1458,6 +1465,49 @@ func (t *ImageTemplate) GetRepositoryByCodename(codename string) *PackageReposit
 	return nil
 }
 
+// UnmarshalYAML implements yaml.Unmarshaler to record which opt-in booleans the
+// overlayPolicy section spelled out, so `extends` merging can inherit the rest.
+func (p *OverlayPolicy) UnmarshalYAML(unmarshal func(interface{}) error) error {
+	type alias OverlayPolicy
+	if err := unmarshal((*alias)(p)); err != nil {
+		return err
+	}
+	var keys map[string]interface{}
+	if err := unmarshal(&keys); err != nil {
+		return err
+	}
+	_, p.allowDowngradeSet = keys["allowDowngrade"]
+	_, p.allowPackageRemovalSet = keys["allowPackageRemoval"]
+	_, p.allowKernelUpgradeSet = keys["allowKernelUpgrade"]
+	return nil
+}
+
+// MarshalYAML writes an opt-in that a layer set to false explicitly, which the
+// omitempty tags would drop. Without it a saved layer reloads as "unset" and
+// inherits the parent's true value again.
+func (p OverlayPolicy) MarshalYAML() (interface{}, error) {
+	type plain OverlayPolicy
+	var node yaml.Node
+	if err := node.Encode(plain(p)); err != nil {
+		return nil, err
+	}
+	for _, opt := range []struct {
+		key      string
+		set, val bool
+	}{
+		{"allowDowngrade", p.allowDowngradeSet, p.AllowDowngrade},
+		{"allowPackageRemoval", p.allowPackageRemovalSet, p.AllowPackageRemoval},
+		{"allowKernelUpgrade", p.allowKernelUpgradeSet, p.AllowKernelUpgrade},
+	} {
+		if opt.set && !opt.val {
+			node.Content = append(node.Content,
+				&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: opt.key},
+				&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!bool", Value: "false"})
+		}
+	}
+	return &node, nil
+}
+
 // UnmarshalYAML implements yaml.Unmarshaler to track if immutability section was provided
 func (i *ImmutabilityConfig) UnmarshalYAML(unmarshal func(interface{}) error) error {
 	// Use a type alias to avoid infinite recursion
@@ -1642,16 +1692,25 @@ func (t *ImageTemplate) validateBaseline() error {
 		if t.Baseline != nil && t.Baseline.Source != nil {
 			return fmt.Errorf("baseline: source must not be set when mode is %q", BaselineModeCreate)
 		}
-		if t.OverlayPolicy != nil {
-			return fmt.Errorf("overlayPolicy must not be set when baseline.mode is %q", BaselineModeCreate)
-		}
 		// A template with `extends` set may be inheriting `baseline.mode: overlay`
 		// from a parent layer without redeclaring it here, so this layer's own
 		// (defaulted) create-mode determination is not yet authoritative — defer
-		// the disk.maxSize rejection to the final, folded template instead of
-		// rejecting a valid overlay child mid-chain (see LoadAndMergeTemplate,
-		// which re-validates both the overlay and create-mode merge results).
-		if strings.TrimSpace(t.Disk.MaxSize) != "" && strings.TrimSpace(t.Extends) == "" {
+		// the overlayPolicy and disk.maxSize rejections to the final, folded
+		// template instead of rejecting a valid overlay child mid-chain (see
+		// LoadAndMergeTemplate, which re-validates both the overlay and create-mode
+		// merge results).
+		inheritsMode := strings.TrimSpace(t.Extends) != ""
+		if t.OverlayPolicy != nil && !inheritsMode {
+			return fmt.Errorf("overlayPolicy must not be set when baseline.mode is %q", BaselineModeCreate)
+		}
+		// Still check this layer's own overlayPolicy fields now, so an error names
+		// this file; the packageOperation couplings wait for the merged template.
+		if t.OverlayPolicy != nil {
+			if err := t.OverlayPolicy.validate(false); err != nil {
+				return err
+			}
+		}
+		if strings.TrimSpace(t.Disk.MaxSize) != "" && !inheritsMode {
 			return fmt.Errorf("disk.maxSize is only supported when baseline.mode is %q", BaselineModeOverlay)
 		}
 	case BaselineModeOverlay:
@@ -1676,8 +1735,14 @@ func (t *ImageTemplate) validateBaseline() error {
 				"must be one of %q, %q, %q, %q. Support for additional formats is tracked in the overlay backlog",
 				format, BaselineFormatRaw, BaselineFormatQcow2, BaselineFormatVHD, BaselineFormatVHDX)
 		}
+		// A layer that extends a parent can still be overridden by a child layer
+		// above it, so its opt-in couplings (allowKernelUpgrade needs
+		// additive-and-upgrade, for example) are only checkable on the merged
+		// template. Its other fields are still checked here, so an error names this
+		// file.
+		extendsParent := strings.TrimSpace(t.Extends) != ""
 		if t.OverlayPolicy != nil {
-			if err := t.OverlayPolicy.validate(); err != nil {
+			if err := t.OverlayPolicy.validate(!extendsParent); err != nil {
 				return err
 			}
 		}
@@ -1947,7 +2012,7 @@ func validateKernelPackageName(field, name string) error {
 	return nil
 }
 
-func (p *OverlayPolicy) validate() error {
+func (p *OverlayPolicy) validate(checkOpCoupling bool) error {
 	op := p.PackageOperation
 	if op == "" {
 		op = OverlayPackageOpAdditiveOnly
@@ -1962,11 +2027,11 @@ func (p *OverlayPolicy) validate() error {
 		return fmt.Errorf("overlayPolicy.packageOperation must be %q or %q (got %q)",
 			OverlayPackageOpAdditiveOnly, OverlayPackageOpAdditiveAndUpgrade, p.PackageOperation)
 	}
-	if p.AllowDowngrade && op != OverlayPackageOpAdditiveAndUpgrade {
+	if checkOpCoupling && p.AllowDowngrade && op != OverlayPackageOpAdditiveAndUpgrade {
 		return fmt.Errorf("overlayPolicy.allowDowngrade requires packageOperation %q (got %q)",
 			OverlayPackageOpAdditiveAndUpgrade, op)
 	}
-	if p.AllowKernelUpgrade && op != OverlayPackageOpAdditiveAndUpgrade {
+	if checkOpCoupling && p.AllowKernelUpgrade && op != OverlayPackageOpAdditiveAndUpgrade {
 		return fmt.Errorf("overlayPolicy.allowKernelUpgrade requires packageOperation %q (got %q)",
 			OverlayPackageOpAdditiveAndUpgrade, op)
 	}
@@ -1975,7 +2040,7 @@ func (p *OverlayPolicy) validate() error {
 	// additive-only (the default) allowPackageRemoval is rejected rather than
 	// silently ignored, so a template that expects removals fails loudly instead
 	// of building an image where the conflicting baseline package was left in place.
-	if p.AllowPackageRemoval && op != OverlayPackageOpAdditiveAndUpgrade {
+	if checkOpCoupling && p.AllowPackageRemoval && op != OverlayPackageOpAdditiveAndUpgrade {
 		return fmt.Errorf("overlayPolicy.allowPackageRemoval requires packageOperation %q (got %q)",
 			OverlayPackageOpAdditiveAndUpgrade, op)
 	}
@@ -2009,7 +2074,7 @@ func (p *OverlayPolicy) validate() error {
 			return fmt.Errorf("overlayPolicy.replaceKernel.enableExtraModules %q must contain only module names "+
 				"(letters, digits, underscore, dot, dash) separated by spaces", em)
 		}
-		if op != OverlayPackageOpAdditiveAndUpgrade {
+		if checkOpCoupling && op != OverlayPackageOpAdditiveAndUpgrade {
 			return fmt.Errorf("overlayPolicy.replaceKernel requires packageOperation %q (got %q)",
 				OverlayPackageOpAdditiveAndUpgrade, op)
 		}

@@ -234,7 +234,8 @@ Rules the loader enforces:
   `url`. A `url` must be `https`.
 - `overlayPolicy` is only allowed when `mode` is `overlay`. Because `mode`
   defaults to `create`, a template that sets `overlayPolicy` without a
-  `baseline` is rejected.
+  `baseline` is rejected — unless it `extends:` a template that is in overlay
+  mode, so a per-platform child can declare just its own `overlayPolicy` fields.
 - Overlay is additive by default: packages are added, never removed or
   downgraded, and a conflict fails the preflight gate. `packageOperation:
   additive-and-upgrade` also permits upgrading a present baseline package, and
@@ -265,26 +266,31 @@ Canonical noble cloud image (qcow2, never modified in place)
        -> ubuntu24-x86_64-robotics-jazzy-overlay-extends.yml  + ROS 2 Jazzy, OpenVINO, Gazebo, SLAM
 ```
 
-**The child must declare neither `baseline` nor `overlayPolicy`.** This is not a
-style preference — it decides whether the child's packages are *added* or
-*substituted*:
+**The child normally omits `baseline`.** It then inherits the parent's baseline
+image, and its packages are added to the parent's:
 
 ```
-child WITHOUT baseline -> packages: [parent's…, child's…]   additive
-child WITH    baseline -> packages: [child's…]              parent's packages LOST
+child WITHOUT baseline -> baseline: parent's              packages: [parent's…, child's…]
+child WITH    baseline -> baseline: child's (replaces)    packages: [parent's…, child's…]
 ```
 
-Why: `MergeConfigurations` replaces the package list outright when the template
-being merged is itself overlay-mode, and `IsOverlayMode()` is true exactly when
-`baseline` is non-nil. A child that omits `baseline` is not overlay-mode *at its
-own layer*, so the restriction never fires and the lists accumulate. Declaring
-`baseline` in the child flips that silently — no error, just a smaller image.
+Packages accumulate either way: `MergeConfigurations` unions the package lists of
+the layers whether or not the child is overlay-mode. What a `baseline` in the
+child changes is the image: its block replaces the parent's wholesale (source
+path, format and everything else under `baseline`), with no per-field merge. Only
+declare it to point the child at a different baseline image than its parent's.
 
-`overlayPolicy` on its own is worse than useless: it fails validation before the
-merge even happens, because the leaf is validated as a standalone file first and
-`overlayPolicy` is only legal alongside `baseline.mode: overlay`.
+A child may declare `overlayPolicy` without `baseline`. It inherits the overlay
+mode and the parent's policy, and the policy is merged field by field: a
+non-empty `packageOperation`, `conflictPolicy`, `kernelCmdline` or `grubDefault`
+in the child overrides the parent's, a boolean such as `allowKernelUpgrade`
+overrides it only when the child sets it explicitly, and every unset field is
+inherited, except `replaceKernel`, which a child must set itself. A per-platform
+child can therefore set one field without repeating the rest. Couplings between
+fields (for example `allowKernelUpgrade` needs `packageOperation:
+additive-and-upgrade`) are checked on the merged policy.
 
-Two more consequences of the same merge order, both load-bearing:
+Two more consequences of the merge order, both load-bearing:
 
 - **Parent packages are prepended.** Put order-coupled packages in the parent and
   the ordering becomes structural. The robotics base holds the
