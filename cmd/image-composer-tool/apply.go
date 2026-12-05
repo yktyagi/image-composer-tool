@@ -60,14 +60,8 @@ func executeApply(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return fmt.Errorf("loading and merging template: %w", err)
 	}
-	if !template.IsOverlayMode() {
-		return fmt.Errorf("apply requires an overlay-mode template: set baseline.mode to %q", config.BaselineModeOverlay)
-	}
-	// A live kernel swap purges the running kernel before its replacement is
-	// installed and verified; a failure in between can leave nothing to boot.
-	if p := template.OverlayPolicy; p != nil && p.ReplaceKernel != nil {
-		return fmt.Errorf("apply does not support overlayPolicy.replaceKernel: it would remove the running " +
-			"kernel before the replacement is verified; use allowKernelUpgrade, or build an image instead")
+	if err := checkApplyTemplate(template); err != nil {
+		return err
 	}
 	template.ApplyToHost = true
 	// Like build, hand the temp dir (GPG keys, repo metadata) back to the sudo user,
@@ -103,6 +97,20 @@ func executeApply(cmd *cobra.Command, args []string) error {
 	}
 	if _, err := fmt.Fprintln(cmd.OutOrStdout(), msg); err != nil {
 		return fmt.Errorf("writing result: %w", err)
+	}
+	return nil
+}
+
+// checkApplyTemplate rejects templates apply cannot install on a running system.
+func checkApplyTemplate(template *config.ImageTemplate) error {
+	if !template.IsOverlayMode() {
+		return fmt.Errorf("apply requires an overlay-mode template: set baseline.mode to %q", config.BaselineModeOverlay)
+	}
+	// A live kernel swap purges the running kernel before its replacement is
+	// installed and verified; a failure in between can leave nothing to boot.
+	if p := template.OverlayPolicy; p != nil && p.ReplaceKernel != nil {
+		return fmt.Errorf("apply does not support overlayPolicy.replaceKernel: it would remove the running " +
+			"kernel before the replacement is verified; use allowKernelUpgrade, or build an image instead")
 	}
 	return nil
 }

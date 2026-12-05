@@ -115,6 +115,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     zstd \
     curl \
     wget \
+    openssh-client \
     sudo \
     lsb-release \
     gnupg \

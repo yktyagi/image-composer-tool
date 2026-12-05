@@ -43,14 +43,16 @@ func main() {
 	rootCmd := createRootCommand()
 	security.AttachRecursive(rootCmd, security.DefaultLimits())
 
-	// Install a cancellable root context that fires on SIGINT/SIGTERM.
+	// Install a cancellable root context that fires on SIGINT/SIGTERM, and on SIGHUP,
+	// which is what a closed terminal or a dropped SSH session (a deploy's remote
+	// apply) delivers: without it the process dies without any of the cleanup below.
 	// The build subcommand observes cmd.Context() to bind the shell layer
 	// to this ctx (via shell.SetContext) so a signal cascades into:
 	//   - SIGTERM to each spawned bash/sudo/tool process group (Phase 1),
 	//   - LIFO cleanup of registered mounts and loop devices (Phase 3+4),
 	//   - a wrapped context.Canceled error from executeBuild.
 	ctx, stopSignalCtx := signal.NotifyContext(context.Background(),
-		os.Interrupt, syscall.SIGTERM)
+		cancellationSignals...)
 	defer stopSignalCtx()
 
 	// Second-signal hard exit: if the operator hits Ctrl+C again while
@@ -88,8 +90,13 @@ func exitCodeForError(err error) int {
 	return 1
 }
 
+// cancellationSignals are the signals that start cooperative cancellation and,
+// the second time one arrives, the hard exit. SIGHUP is what a closed terminal or
+// a dropped SSH session delivers.
+var cancellationSignals = []os.Signal{os.Interrupt, syscall.SIGTERM, syscall.SIGHUP}
+
 // watchForSecondSignal installs an independent signal handler that hard-exits
-// on the second SIGINT/SIGTERM. Go delivers each signal to every channel
+// on the second cancellation signal. Go delivers each signal to every channel
 // registered via signal.Notify, so this channel receives the first signal too
 // (in parallel with the one NotifyContext uses to cancel the build ctx in
 // main) — we drain that first delivery and act only on the second. Runs on its
@@ -99,7 +106,7 @@ func exitCodeForError(err error) int {
 // wedged.
 func watchForSecondSignal() {
 	sigCh := make(chan os.Signal, 2)
-	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	signal.Notify(sigCh, cancellationSignals...)
 	<-sigCh // first signal: also delivered to NotifyContext's channel; ignore here.
 	<-sigCh // second signal: hard exit.
 	fmt.Fprintln(os.Stderr, "second signal received; exiting immediately")
@@ -174,6 +181,7 @@ The tool supports building custom images for:
 	// Add all subcommands
 	rootCmd.AddCommand(createBuildCommand())
 	rootCmd.AddCommand(createApplyCommand())
+	rootCmd.AddCommand(createDeployCommand())
 	rootCmd.AddCommand(createValidateCommand())
 	rootCmd.AddCommand(createServeCommand())
 	rootCmd.AddCommand(createVersionCommand())

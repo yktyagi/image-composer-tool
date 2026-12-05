@@ -1,11 +1,13 @@
 package shell_test
 
 import (
+	"context"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/open-edge-platform/image-composer-tool/internal/utils/shell"
 )
@@ -521,4 +523,104 @@ func TestQuoteArgNeutralizesExpansion(t *testing.T) {
 			t.Errorf("bash expanded %q to %q; single-quoting must prevent expansion", in, string(out))
 		}
 	}
+}
+
+func TestExecCmdInteractive(t *testing.T) {
+	tests := []struct {
+		name    string
+		cmd     string
+		wantErr string // substring; empty means success
+	}{
+		{name: "allowlisted command", cmd: "ls / | tail -n 1"},
+		{name: "pipeline fails if an early stage fails", cmd: "ls /nonexistent-ict-path | tail -n 1",
+			wantErr: "command failed"},
+		{name: "command not in the allowlist", cmd: "nc -l 1234", wantErr: "not found in commandMap"},
+		{name: "non-allowlisted stage of a pipeline", cmd: "ls / | nc host 1", wantErr: "not found in commandMap"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := shell.ExecCmdInteractive(tt.cmd)
+			if tt.wantErr == "" {
+				if err != nil {
+					t.Fatalf("ExecCmdInteractive(%q): %v", tt.cmd, err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("ExecCmdInteractive(%q) err = %v, want it to contain %q", tt.cmd, err, tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestExecCmdInteractive_StopsWhenContextIsCancelled(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	defer shell.SetContext(ctx)()
+
+	start := time.Now()
+	err := shell.ExecCmdInteractive("sleep 30")
+	if err == nil {
+		t.Fatal("ExecCmdInteractive returned nil for a command that was cancelled")
+	}
+	if elapsed := time.Since(start); elapsed > 10*time.Second {
+		t.Fatalf("command was still running %s after the context was cancelled", elapsed)
+	}
+}
+
+// A cancelled context stops every stage of a pipeline, not only the shell that
+// runs it.
+func TestExecCmdInteractive_CancelStopsPipelineStages(t *testing.T) {
+	if _, err := os.Stat("/proc/self/task"); err != nil {
+		t.Skip("needs /proc")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	defer shell.SetContext(ctx)()
+
+	// Durations no other process uses, so the processes can be told apart.
+	if err := shell.ExecCmdInteractive("sleep 31.337 | sleep 31.338"); err == nil {
+		t.Fatal("ExecCmdInteractive returned nil for a command that was cancelled")
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		left := runningSleeps(t, "31.337", "31.338")
+		if len(left) == 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("pipeline stages still running after cancellation: %v", left)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// runningSleeps returns the pids of live sleep processes with one of the given
+// durations as their argument.
+func runningSleeps(t *testing.T, durations ...string) []string {
+	t.Helper()
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		t.Fatalf("reading /proc: %v", err)
+	}
+	var found []string
+	for _, e := range entries {
+		data, err := os.ReadFile(filepath.Join("/proc", e.Name(), "cmdline"))
+		if err != nil {
+			continue
+		}
+		args := strings.Split(strings.TrimRight(string(data), "\x00"), "\x00")
+		if len(args) != 2 || filepath.Base(args[0]) != "sleep" {
+			continue
+		}
+		for _, d := range durations {
+			if args[1] == d {
+				if stat, err := os.ReadFile(filepath.Join("/proc", e.Name(), "stat")); err == nil &&
+					!strings.Contains(string(stat), ") Z ") {
+					found = append(found, e.Name())
+				}
+			}
+		}
+	}
+	return found
 }

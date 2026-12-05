@@ -15,6 +15,7 @@
       - [ISO build artifacts](#iso-build-artifacts)
       - [Build cancellation](#build-cancellation)
     - [Apply Command](#apply-command)
+    - [Deploy Command](#deploy-command)
     - [Validate Command](#validate-command)
     - [Resolve Command](#resolve-command)
     - [Inspect Command](#inspect-command)
@@ -229,7 +230,7 @@ baseline image instead of building one from scratch. See
 
 #### Build cancellation
 
-Sending `SIGINT` (Ctrl+C) or `SIGTERM` to a running build triggers cooperative cleanup before the tool exits:
+Sending `SIGINT` (Ctrl+C), `SIGTERM` or `SIGHUP` (a closed terminal or a dropped SSH session) to a running build triggers cooperative cleanup before the tool exits:
 
 1. The signal cancels an ambient `context.Context` that is bound to every subsequent shell subprocess. Because those subprocesses are spawned into their own process group, a single `SIGTERM` to the negative process-group id reaps `bash`, `sudo`, and the real tool (`mmdebstrap`, `apt`, `mksquashfs`, `losetup`, `mkfs.*`, `xorriso`, `dracut`, `ukify`, `sbsign`, `qemu-img`, …) together. Every ICT-spawned tool terminates on `SIGTERM`, so the group exits cooperatively. If the leader (`bash` acting as the group's `cmd.Process`) has not exited within 5 s, the Go runtime's `WaitDelay` escalation sends `SIGKILL` to that leader specifically — `WaitDelay` does not broadcast `SIGKILL` to the whole process group. The group is expected to be gone by then via the earlier `SIGTERM`; the leader-level `SIGKILL` is a backstop for a wedged pipe on the leader itself, not a group-wide kill.
 2. Pure-Go HTTP work (DEB/RPM package downloads and repository metadata fetches) observes the same ambient context: `http.Client.Do` calls carry the ctx via `http.NewRequestWithContext`, in-flight requests cancel as soon as it fires, and the retry backoff aborts within one delay quantum instead of running to completion. This covers `pkgfetcher.FetchPackages`, `rpmutils.fetchURLWithRetry`, and `debutils.checkFileExists`.
@@ -328,6 +329,112 @@ sudo image-composer-tool apply --dry-run bkc/mtl-default.yml
 # Apply the template, then reboot
 sudo image-composer-tool apply bkc/mtl-default.yml && sudo reboot
 ```
+
+### Deploy Command
+
+Run [`apply`](#apply-command) on a remote machine over SSH, from a build host
+or laptop. `image-composer-tool` does not need to be installed on the target:
+`deploy` copies it there first.
+
+```bash
+image-composer-tool deploy --host [USER@]HOST [flags] TEMPLATE_FILE
+```
+
+**Arguments:**
+
+- `TEMPLATE_FILE` - Path to an overlay-mode YAML image template (required).
+
+**Flags:**
+
+| Flag | Description |
+| ---- | ----------- |
+| `--host [USER@]HOST` | The target machine (required). A host alias from `~/.ssh/config` also works. |
+| `--port PORT` | SSH port on the target. Default: the `ssh` default. |
+| `-i, --identity FILE` | SSH private key file. |
+| `--dry-run` | Run `apply --dry-run` on the target. The target is not modified. |
+
+**Description:**
+
+`deploy` runs as a normal user and uses the system `ssh` client. It:
+
+1. Copies this `image-composer-tool` binary, the configuration directory, the
+   template, the templates it `extends`, its `additionalFiles` and its
+   `sshAuthorizedKeysFiles` to `~/ict-deploy` on the target. The directory
+   layout of the template files is kept, so relative `extends`,
+   `additionalFiles` and `sshAuthorizedKeysFiles` paths resolve as they do
+   locally. An absolute `extends`, `additionalFiles` `local` or
+   `sshAuthorizedKeysFiles` path is rejected, as is a package repository that
+   reads local files (`path`, local `packages` entries or a local GPG key),
+   because the target would look for them on its own disk. The template is
+   loaded as `apply` will load it before anything is copied, so a template
+   `apply` would reject, such as one with a symlinked SSH key file, fails
+   locally. An `additionalFiles` `local` path must be a regular file, not a
+   directory. The files are laid out under `templates` from the highest
+   directory a relative reference is found under or climbs to (`../..` and the
+   like), so those references still resolve; a reference that climbs above the
+   root of the file system is rejected. The target's provider must support overlay
+   templates (Ubuntu and Debian do), and the binary is the one you run, so it
+   must be built for the template's `target.arch`: deploy fails before anything
+   is copied when the two architectures differ, and does not build or fetch a
+   binary for another one. The
+   `config` directory is copied as it is: a key or other path in a provider
+   configuration (such as the system keyring Ubuntu's `pbGPGKey` names) is read
+   on the target, so a path there must exist on the target. The
+   `templates` and `config` directories there are replaced on each deploy, once
+   the new files have been unpacked in full, so a file you removed or moved
+   locally does not stay behind on the target and a transfer that fails part way
+   leaves the previous files in place. Do not run two deploys to the same user
+   on the same target at once: they share `~/ict-deploy`, and one can replace
+   the template files the other is about to apply.
+2. Runs `sudo -E ./image-composer-tool --config image-composer-tool.yml apply`
+   in `~/ict-deploy` on the target and streams its output. `sudo -E` keeps the SSH session's environment,
+   including any proxy variables, where the target's sudo policy allows it.
+
+SSH and `sudo` on the target may prompt for passwords. The target needs `sudo`
+and `tar`. A Debian or Ubuntu target also needs `dpkg-dev` when the template has a
+`packageRepositories` entry that lists `packages`: `apply` builds a repository from
+them with `dpkg-scanpackages` and does not install it. The generated global configuration keeps the local log level and
+worker count, and a log file you configured is written to `~/ict-deploy/logs`
+under the same name; `ai` and `oep_installer` settings are not copied. The package
+cache stays in `~/ict-deploy/cache` on the target. Ctrl-C is passed to the remote `apply`, which stops as described in
+[Build cancellation](#build-cancellation). `deploy` returns the remote
+`apply`'s result. Reboot the target to activate kernel, initramfs or GRUB
+changes.
+
+The copied files stay in `~/ict-deploy`, so after the first `deploy` you can also
+run `apply` on the target itself, without `deploy`:
+
+```bash
+cd ~/ict-deploy
+sudo ./image-composer-tool --config image-composer-tool.yml apply templates/TEMPLATE_FILE
+```
+
+Run it from that directory: the `image-composer-tool.yml` there points the tool
+at its `config` directory and package cache. The template is under `templates/`
+with the same layout it has on the build host.
+
+**Example:**
+
+```bash
+# Preview what would change on the board
+image-composer-tool deploy --host user@board --dry-run bkc/mtl-default.yml
+
+# Apply, then reboot the board
+image-composer-tool deploy --host user@board bkc/mtl-default.yml && ssh -t user@board sudo reboot
+```
+
+**Known limitations (planned follow-up):**
+
+- Two deploys to the same user on the same target must not run at once. They share
+  `~/ict-deploy` and nothing locks it, so one deploy can replace the template files
+  the other is about to apply. A follow-up could give each deploy its own directory
+  on the target or take a lock.
+- `apply`, and so `deploy`, checks the planned package changes against the packages
+  installed when the preflight runs, and installs them a short time later. A package
+  change made by another process in between, such as another `apt` or `dpkg` run or
+  unattended upgrades, is not detected, so the install can act on a stale preflight
+  report. Run it while nothing else is changing packages on the target. A follow-up
+  could hold the package manager's lock from the preflight to the end of the install.
 
 ### Validate Command
 
