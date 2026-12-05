@@ -26,7 +26,7 @@ type builderSeams struct {
 	proxy         func(string, config.ProxyConfig) error
 	configure     func(*config.ImageTemplate, string) error
 	regenBoot     func(*config.ImageTemplate, *BaselineInfo, string, *InstallResult, *ResolutionPlan, bool) error
-	grubRegen     func(*config.ImageTemplate, *BaselineInfo, string) error
+	grubRegen     func(*config.ImageTemplate, *BaselineInfo, string, bool) error
 	addFiles      func(*config.ImageTemplate, string, string) error
 	resize        func(*config.ImageTemplate, *Context, *Layout, *ResolutionPlan) error
 	sbom          func(*config.ImageTemplate, *BaselineInfo, string, *ResolutionPlan, *PreflightReport) (*overlaySBOMArtifacts, error)
@@ -185,7 +185,7 @@ func installOverlayTestBuilder(t *testing.T, r *builderRecorder) *Builder {
 		r.note("regenBoot")
 		return r.regenErr
 	}
-	builderGrubRegenFn = func(*config.ImageTemplate, *BaselineInfo, string) error {
+	builderGrubRegenFn = func(*config.ImageTemplate, *BaselineInfo, string, bool) error {
 		r.note("grubRegen")
 		return r.grubRegenErr
 	}

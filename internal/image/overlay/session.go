@@ -367,7 +367,7 @@ func (b *Builder) Build() error {
 	// the default boot entry) before regenerating. It never touches the bootloader
 	// binary or the read-only ESP; the regenerated grub.cfg lives on the writable root.
 	if err := b.timeStage("GRUB Regeneration", func() error {
-		if gerr := builderGrubRegenFn(b.template, b.info, b.layout.RootMount); gerr != nil {
+		if gerr := builderGrubRegenFn(b.template, b.info, b.layout.RootMount, hasKernelUpgrade(b.report)); gerr != nil {
 			return fmt.Errorf("overlay build: GRUB regeneration failed: %w", gerr)
 		}
 		return nil
