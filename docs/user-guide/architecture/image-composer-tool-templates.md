@@ -618,6 +618,11 @@ plus `allowPackageRemoval: true`) to it.
 > package is installed or removed. Userspace kernel-adjacent packages
 > (`linux-libc-dev`, `linux-tools-common`, rpm `kernel-headers`/`kernel-devel`) are
 > **not** removed.
+>
+> `replaceKernel` is for image builds only. `apply` and `deploy` reject it: a swap
+> deletes the old kernel before it installs the new one, so a failure in between
+> can leave a running board with no kernel to boot from. On a running board, use
+> `allowKernelUpgrade` instead.
 
 ```yaml
 baseline:

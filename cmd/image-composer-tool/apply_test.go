@@ -1,0 +1,213 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/open-edge-platform/image-composer-tool/internal/config"
+	"github.com/open-edge-platform/image-composer-tool/internal/provider"
+)
+
+// applyFakeProvider is an overlay-capable fake that also records whether the
+// template it was handed was marked ApplyToHost.
+type applyFakeProvider struct {
+	gateFakeProvider
+	sawApplyToHost bool
+}
+
+func (f *applyFakeProvider) SupportsOverlay(string, string) bool { return true }
+
+func (f *applyFakeProvider) PreProcess(t *config.ImageTemplate) error {
+	f.sawApplyToHost = t.ApplyToHost
+	return f.gateFakeProvider.PreProcess(t)
+}
+
+// runApplyCmd runs `apply` with the given args against the fake provider, as
+// root unless asRoot is false.
+func runApplyCmd(t *testing.T, f *applyFakeProvider, asRoot bool, args ...string) (string, error) {
+	t.Helper()
+	origProvider, origEuid := initProvider, applyGeteuid
+	initProvider = func(string, string, string) (provider.Provider, error) { return f, nil }
+	applyGeteuid = func() int {
+		if asRoot {
+			return 0
+		}
+		return 1000
+	}
+	t.Cleanup(func() {
+		initProvider, applyGeteuid = origProvider, origEuid
+		applyDryRun = false
+	})
+
+	cmd := createApplyCommand()
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetErr(&out)
+	cmd.SetArgs(args)
+	err := cmd.Execute()
+	return out.String(), err
+}
+
+func TestApply(t *testing.T) {
+	tests := []struct {
+		name      string
+		overlay   bool
+		asRoot    bool
+		flags     []string
+		wantErr   string // substring; empty means success
+		wantPhase [3]bool
+		wantOut   string
+	}{
+		{name: "applies", overlay: true, asRoot: true,
+			wantPhase: [3]bool{true, true, true}, wantOut: "Apply complete"},
+		{name: "dry run stops after pre-processing", overlay: true, asRoot: true,
+			flags: []string{"--dry-run"}, wantPhase: [3]bool{true, false, true}, wantOut: "the system was not modified"},
+		{name: "requires root", overlay: true, asRoot: false, wantErr: "must be run as root"},
+		{name: "requires overlay template", overlay: false, asRoot: true,
+			wantErr: "requires an overlay-mode template"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tmpl := createModeTestTemplate(t)
+			if tt.overlay {
+				tmpl = createOverlayTestTemplate(t, "ubuntu", "ubuntu24", "x86_64")
+			}
+			f := &applyFakeProvider{}
+			out, err := runApplyCmd(t, f, tt.asRoot, append(tt.flags, tmpl)...)
+
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("error = %v, want containing %q", err, tt.wantErr)
+				}
+				if f.preEntered {
+					t.Error("provider must not run when apply is refused")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			got := [3]bool{f.preEntered, f.buildEntered, f.postEntered}
+			if got != tt.wantPhase {
+				t.Errorf("pre/build/post entered = %v, want %v", got, tt.wantPhase)
+			}
+			if !f.sawApplyToHost {
+				t.Error("provider did not receive a template marked ApplyToHost")
+			}
+			if !strings.Contains(out, tt.wantOut) {
+				t.Errorf("output %q does not contain %q", out, tt.wantOut)
+			}
+		})
+	}
+}
+
+func TestApply_DryRunPassesSentinelToPostProcess(t *testing.T) {
+	f := &applyFakeProvider{}
+	tmpl := createOverlayTestTemplate(t, "ubuntu", "ubuntu24", "x86_64")
+	if _, err := runApplyCmd(t, f, true, "--dry-run", tmpl); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !errors.Is(f.postBuildErr, errApplyDryRun) {
+		t.Errorf("PostProcess buildErr = %v, want errApplyDryRun so nothing is finalized", f.postBuildErr)
+	}
+}
+
+func TestApply_PreProcessFailureStillRunsPostProcess(t *testing.T) {
+	f := &applyFakeProvider{}
+	f.postResult = func(error) error { return nil }
+	orig := initProvider
+	t.Cleanup(func() { initProvider = orig })
+
+	tmpl := createOverlayTestTemplate(t, "ubuntu", "ubuntu24", "x86_64")
+	failing := &failingPreProvider{applyFakeProvider: f}
+	origEuid := applyGeteuid
+	applyGeteuid = func() int { return 0 }
+	initProvider = func(string, string, string) (provider.Provider, error) { return failing, nil }
+	t.Cleanup(func() { applyGeteuid = origEuid })
+
+	cmd := createApplyCommand()
+	cmd.SetOut(&bytes.Buffer{})
+	cmd.SetErr(&bytes.Buffer{})
+	cmd.SetArgs([]string{tmpl})
+	if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "pre-processing failed") {
+		t.Fatalf("error = %v, want pre-processing failure", err)
+	}
+	if f.buildEntered || !f.postEntered {
+		t.Errorf("build/post entered = %v/%v, want false/true", f.buildEntered, f.postEntered)
+	}
+}
+
+// A signal-cancelled apply still runs PostProcess (under a detached ctx) and
+// surfaces context.Canceled so main maps it to exit code 130.
+func TestApply_CancelledRunsPostProcessAndReturnsCanceled(t *testing.T) {
+	f := &applyFakeProvider{}
+	f.postResult = func(error) error { return nil }
+	origProvider, origEuid := initProvider, applyGeteuid
+	t.Cleanup(func() { initProvider, applyGeteuid = origProvider, origEuid })
+	initProvider = func(string, string, string) (provider.Provider, error) { return f, nil }
+	applyGeteuid = func() int { return 0 }
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	cmd := createApplyCommand()
+	cmd.SetOut(&bytes.Buffer{})
+	cmd.SetErr(&bytes.Buffer{})
+	cmd.SetArgs([]string{createOverlayTestTemplate(t, "ubuntu", "ubuntu24", "x86_64")})
+	err := cmd.ExecuteContext(ctx)
+	if !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), "apply cancelled") {
+		t.Fatalf("error = %v, want apply cancelled wrapping context.Canceled", err)
+	}
+	if !f.postEntered {
+		t.Error("PostProcess was not run after cancellation")
+	}
+}
+
+// createModeTestTemplate writes a minimal valid create-mode (non-overlay) template.
+func createModeTestTemplate(t *testing.T) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "create.yml")
+	content := "image:\n  name: create-test\n  version: \"1.0.0\"\n" +
+		"target:\n  os: ubuntu\n  dist: ubuntu24\n  arch: x86_64\n  imageType: raw\n"
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatalf("writing template: %v", err)
+	}
+	return path
+}
+
+// failingPreProvider fails PreProcess so the cleanup path can be checked.
+type failingPreProvider struct{ *applyFakeProvider }
+
+func (f *failingPreProvider) PreProcess(*config.ImageTemplate) error {
+	return errors.New("resolve failed")
+}
+
+// apply refuses a kernel swap on the running system, before touching anything.
+func TestApply_RejectsReplaceKernel(t *testing.T) {
+	tmpl := createOverlayTestTemplate(t, "ubuntu", "ubuntu24", "x86_64")
+	policy := "\noverlayPolicy:\n  packageOperation: additive-and-upgrade\n" +
+		"  replaceKernel:\n    package: linux-image-generic\n"
+	f, err := os.OpenFile(tmpl, os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatalf("opening template: %v", err)
+	}
+	if _, err := f.WriteString(policy); err != nil {
+		t.Fatalf("writing template: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("closing template: %v", err)
+	}
+
+	p := &applyFakeProvider{}
+	_, err = runApplyCmd(t, p, true, "--dry-run", tmpl)
+	if err == nil || !strings.Contains(err.Error(), "replaceKernel") {
+		t.Fatalf("error = %v, want replaceKernel rejected", err)
+	}
+	if p.preEntered {
+		t.Error("PreProcess ran; apply must reject replaceKernel first")
+	}
+}
