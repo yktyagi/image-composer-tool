@@ -1350,51 +1350,59 @@ func TestPurgeOverlayArtifacts(t *testing.T) {
 	}
 }
 
-// TestResolveOverlayPackages_PurgesCacheBeforeResolve confirms the resolver
-// clears the download directory before resolving a non-empty seed, so a stale
-// superset can never be reused as the closure.
-func TestResolveOverlayPackages_PurgesCacheBeforeResolve(t *testing.T) {
-	backend := &fakeBackend{
-		fam:     PackageManagerAPT,
-		closure: []ospackage.PackageInfo{{PkgName: "tree", Version: "2", Arch: "amd64", URL: "https://r/tree.deb"}},
-		arts:    []string{"tree.deb"},
+// TestResolveOverlayPackages_PurgesOnlyRPMCache confirms the resolver clears the
+// download directory before an rpm resolve, whose cache matches by package name
+// and could return a stale superset, but keeps a deb download directory, whose
+// cache matches exact file names, so re-runs reuse the downloads.
+func TestResolveOverlayPackages_PurgesOnlyRPMCache(t *testing.T) {
+	tests := []struct {
+		name       string
+		family     PackageManager
+		osName     string
+		arch       string // deb spelling for apt, rpm spelling for dnf
+		repo       config.ProviderRepoConfig
+		wantPurged bool
+	}{
+		{name: "deb keeps the cache", family: PackageManagerAPT, osName: "ubuntu", arch: "amd64",
+			repo: debProviderRepo()},
+		{name: "rpm purges the cache", family: PackageManagerDNF, osName: "azure-linux", arch: "x86_64",
+			repo: rpmProviderRepo(), wantPurged: true},
 	}
-	template := &config.ImageTemplate{
-		Target:       config.TargetInfo{OS: "ubuntu", Dist: "ubuntu24", Arch: "amd64"},
-		SystemConfig: config.SystemConfig{Packages: []string{"tree"}},
-	}
-	info := &BaselineInfo{OS: "ubuntu", Arch: "amd64", PackageManager: PackageManagerAPT}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			backend := &fakeBackend{
+				fam:     tt.family,
+				closure: []ospackage.PackageInfo{{PkgName: "tree", Version: "2", Arch: tt.arch, URL: "https://r/tree.pkg"}},
+				arts:    []string{"tree.pkg"},
+			}
+			template := &config.ImageTemplate{
+				Target:       config.TargetInfo{OS: tt.osName, Dist: "d1", Arch: tt.arch},
+				SystemConfig: config.SystemConfig{Packages: []string{"tree"}},
+			}
+			info := &BaselineInfo{OS: tt.osName, Arch: tt.arch, PackageManager: tt.family}
 
-	origBackend := selectResolverBackend
-	origLoader := loadProviderRepoConfig
-	origClear := clearOverlayCacheDir
-	defer func() {
-		selectResolverBackend = origBackend
-		loadProviderRepoConfig = origLoader
-		clearOverlayCacheDir = origClear
-	}()
-	selectResolverBackend = func(PackageManager) (resolverBackend, error) { return backend, nil }
-	loadProviderRepoConfig = func(_, _, _ string) ([]config.ProviderRepoConfig, error) {
-		return []config.ProviderRepoConfig{debProviderRepo()}, nil
-	}
+			origBackend, origLoader, origClear := selectResolverBackend, loadProviderRepoConfig, clearOverlayCacheDir
+			t.Cleanup(func() {
+				selectResolverBackend, loadProviderRepoConfig, clearOverlayCacheDir = origBackend, origLoader, origClear
+			})
+			selectResolverBackend = func(PackageManager) (resolverBackend, error) { return backend, nil }
+			loadProviderRepoConfig = func(_, _, _ string) ([]config.ProviderRepoConfig, error) {
+				return []config.ProviderRepoConfig{tt.repo}, nil
+			}
+			var clearedDir string
+			clearOverlayCacheDir = func(dir string) error { clearedDir = dir; return nil }
 
-	var clearedDir string
-	cleared := false
-	clearOverlayCacheDir = func(dir string) error {
-		clearedDir = dir
-		cleared = true
-		return nil
-	}
-
-	plan, err := ResolveOverlayPackages(template, info, nil)
-	if err != nil {
-		t.Fatalf("ResolveOverlayPackages: %v", err)
-	}
-	if !cleared {
-		t.Fatal("expected the cache to be purged before resolving a non-empty seed")
-	}
-	if clearedDir != plan.DownloadDir {
-		t.Errorf("purged %q, want the plan download dir %q", clearedDir, plan.DownloadDir)
+			plan, err := ResolveOverlayPackages(template, info, nil)
+			if err != nil {
+				t.Fatalf("ResolveOverlayPackages: %v", err)
+			}
+			if purged := clearedDir != ""; purged != tt.wantPurged {
+				t.Fatalf("purged = %v, want %v", purged, tt.wantPurged)
+			}
+			if tt.wantPurged && clearedDir != plan.DownloadDir {
+				t.Errorf("purged %q, want the plan download dir %q", clearedDir, plan.DownloadDir)
+			}
+		})
 	}
 }
 

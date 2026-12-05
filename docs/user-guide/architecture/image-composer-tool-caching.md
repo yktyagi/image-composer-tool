@@ -101,6 +101,15 @@ flowchart TD
 6. **Store in Cache**: Save verified package for future use
 7. **Generate Dependency Graph**: Update `chrootpkgs.dot` with dependency information
 
+Overlay builds download into `cache/pkgCache/{provider-id}/overlay/`. On Debian
+and Ubuntu baselines the downloads are kept, so a re-run downloads only the
+packages missing from it, and every package the build uses is checked against the
+repository checksums first. On RPM baselines the directory is emptied before each
+resolve, because the RPM cache check matches by package name and could reuse
+packages the template no longer asks for.
+Run `image-composer-tool cache clean --packages` to delete the cached packages
+and download everything again on the next build.
+
 ### Repository Metadata Caching
 
 Separate from the downloaded packages, the tool caches each repository's **package

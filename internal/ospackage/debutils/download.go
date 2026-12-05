@@ -94,6 +94,11 @@ var (
 )
 
 const urlExistenceCacheFileName = "url_exists_cache.json"
+
+// errDebVerification marks a Validate failure: a package did not match its
+// repository checksum.
+var errDebVerification = errors.New("package verification failed")
+
 const packageListURLCacheFileName = "package_list_url_cache.json"
 
 func urlExistenceCacheFilePath() string {
@@ -1091,11 +1096,31 @@ func Validate(destDir string, downloadPkgList []string) error {
 	results := VerifyDEBs(debPaths, checksumMap, 4)
 	log.Infof("Debian verification took %s", time.Since(start))
 
-	// Check results
+	// Check results. Remove every bad file so a later download fetches it again
+	// instead of finding it in the cache.
+	var firstErr error
+	var rmErrs []error
+	failed := 0
 	for _, r := range results {
-		if !r.OK {
-			return fmt.Errorf("deb %s failed verification: %w", r.Path, r.Error)
+		if r.OK {
+			continue
 		}
+		failed++
+		if firstErr == nil {
+			firstErr = fmt.Errorf("deb %s failed verification: %w", r.Path, r.Error)
+		}
+		if rmErr := os.Remove(r.Path); rmErr != nil && !os.IsNotExist(rmErr) {
+			rmErrs = append(rmErrs, rmErr)
+		}
+	}
+	if len(rmErrs) > 0 {
+		// Not errDebVerification: the bad files are still in the cache, so a
+		// download retry would find and fail on them again.
+		return fmt.Errorf("%d package(s) failed verification and could not be removed from the cache "+
+			"(remove them manually): %w; first failure: %w", failed, errors.Join(rmErrs...), firstErr)
+	}
+	if failed > 0 {
+		return fmt.Errorf("%w: %d package(s) removed from the cache, first: %w", errDebVerification, failed, firstErr)
 	}
 	log.Info("all DEBs verified successfully")
 
@@ -1326,6 +1351,52 @@ func DownloadPackagesComplete(pkgList []string, destDir, dotFile string, pkgSour
 	return downloadPackagesComplete(pkgList, destDir, dotFile, pkgSources, systemRootsOnly, false)
 }
 
+// DownloadPackagesReusingCache is DownloadPackagesComplete for a download
+// directory that is kept between runs. When some resolved packages are missing
+// from destDir it downloads only those, instead of clearing destDir and
+// resolving again, and it verifies every returned package against the
+// repository checksums, including ones that were already cached.
+// A cached file that fails verification is removed and downloaded again once.
+func DownloadPackagesReusingCache(pkgList []string, destDir, dotFile string) ([]string, []ospackage.PackageInfo, error) {
+	files, infos, err := downloadAndVerify(pkgList, destDir, dotFile)
+	if errors.Is(err, errDebVerification) {
+		logger.Logger().Warnf("%v; downloading them again", err)
+		files, infos, err = downloadAndVerify(pkgList, destDir, dotFile)
+	}
+	return files, infos, err
+}
+
+func downloadAndVerify(pkgList []string, destDir, dotFile string) ([]string, []ospackage.PackageInfo, error) {
+	files, infos, err := downloadPackagesComplete(pkgList, destDir, dotFile, nil, false, true)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := requireDownloaded(destDir, files); err != nil {
+		return nil, nil, err
+	}
+	if err := Validate(destDir, files); err != nil {
+		return nil, nil, fmt.Errorf("verifying packages: %w", err)
+	}
+	return files, infos, nil
+}
+
+// requireDownloaded fails with errDebVerification if a package the download
+// reported is not in destDir. Validate only checks the files it finds, so a
+// missing one would otherwise pass unverified.
+func requireDownloaded(destDir string, files []string) error {
+	var missing []string
+	for _, name := range files {
+		if _, err := os.Stat(filepath.Join(destDir, filepath.Base(name))); err != nil {
+			missing = append(missing, filepath.Base(name))
+		}
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("%w: %d package(s) missing from %s after download, first: %s",
+			errDebVerification, len(missing), destDir, missing[0])
+	}
+	return nil
+}
+
 func handleDebCacheRetry(
 	requiredPackages []string,
 	absDestDir string,
@@ -1437,6 +1508,18 @@ func downloadPackagesComplete(pkgList []string, destDir, dotFile string, pkgSour
 	}
 	log.Infof("sorted %d packages for installation", len(sorted_pkgs))
 
+	// If a dot file is specified, generate the dependency graph. This comes before
+	// the cache check so a run served from the cache writes it too.
+	if dotFile != "" {
+		graphPkgs := needed
+		if systemRootsOnly {
+			graphPkgs = dotfilter.FilterPackagesForDot(needed, pkgSources, true)
+		}
+		if err := GenerateDot(graphPkgs, dotFile, pkgSources); err != nil {
+			log.Debugf("generating dot file: %v", err)
+		}
+	}
+
 	if len(sorted_pkgs) > 0 {
 		// Key the cache check on the exact .deb file name (which carries the
 		// version) so a cached older version of a package is not mistaken for
@@ -1456,17 +1539,6 @@ func downloadPackagesComplete(pkgList []string, destDir, dotFile string, pkgSour
 		)
 		if handled {
 			return handledPkgList, handledInfos, handledErr
-		}
-	}
-
-	// If a dot file is specified, generate the dependency graph
-	if dotFile != "" {
-		graphPkgs := needed
-		if systemRootsOnly {
-			graphPkgs = dotfilter.FilterPackagesForDot(needed, pkgSources, true)
-		}
-		if err := GenerateDot(graphPkgs, dotFile, pkgSources); err != nil {
-			log.Debugf("generating dot file: %w", err)
 		}
 	}
 
