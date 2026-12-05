@@ -15,6 +15,7 @@
       - [ISO build artifacts](#iso-build-artifacts)
       - [Build cancellation](#build-cancellation)
     - [Apply Command](#apply-command)
+    - [Deploy Command](#deploy-command)
     - [Validate Command](#validate-command)
     - [Resolve Command](#resolve-command)
     - [Inspect Command](#inspect-command)
@@ -322,6 +323,73 @@ sudo image-composer-tool apply --dry-run bkc/mtl-default.yml
 
 # Apply the template, then reboot
 sudo image-composer-tool apply bkc/mtl-default.yml && sudo reboot
+```
+
+### Deploy Command
+
+Run [`apply`](#apply-command) on a remote machine over SSH, from a build host
+or laptop. `image-composer-tool` does not need to be installed on the target:
+`deploy` copies it there first.
+
+```bash
+image-composer-tool deploy --host [USER@]HOST [flags] TEMPLATE_FILE
+```
+
+**Arguments:**
+
+- `TEMPLATE_FILE` - Path to an overlay-mode YAML image template (required).
+
+**Flags:**
+
+| Flag | Description |
+| ---- | ----------- |
+| `--host [USER@]HOST` | The target machine (required). A host alias from `~/.ssh/config` also works. |
+| `--port PORT` | SSH port on the target. Default: the `ssh` default. |
+| `-i, --identity FILE` | SSH private key file. |
+| `--dry-run` | Run `apply --dry-run` on the target. The target is not modified. |
+
+**Description:**
+
+`deploy` runs as a normal user and uses the system `ssh` client. It:
+
+1. Copies this `image-composer-tool` binary, the configuration directory, the
+   template, the templates it `extends` and its `additionalFiles` to
+   `~/ict-deploy` on the target. The directory layout of the template files is
+   kept, so relative `extends` and `additionalFiles` paths resolve as they do
+   locally. `additionalFiles` with an absolute `local` path are rejected.
+2. Runs `sudo -E ./image-composer-tool --config image-composer-tool.yml apply`
+   in `~/ict-deploy` on the target and streams its output. `sudo -E` keeps the SSH session's environment, so
+   proxy settings in the target's `/etc/environment` apply.
+
+SSH and `sudo` on the target may prompt for passwords. The target needs `sudo`
+and `tar`. The generated global configuration keeps the local log level and
+worker count; `ai` and `oep_installer` settings are not copied. The package
+cache stays in `~/ict-deploy/cache` on the target, so the next deploy reuses
+it. Ctrl-C is passed to the remote `apply`, which stops as described in
+[Build cancellation](#build-cancellation). `deploy` returns the remote
+`apply`'s result. Reboot the target to activate kernel, initramfs or GRUB
+changes.
+
+The copied files stay in `~/ict-deploy`, so after the first `deploy` you can also
+run `apply` on the target itself, without `deploy`:
+
+```bash
+cd ~/ict-deploy
+sudo ./image-composer-tool apply templates/TEMPLATE_FILE
+```
+
+Run it from that directory: the `image-composer-tool.yml` there points the tool
+at its `config` directory and package cache. The template is under `templates/`
+with the same layout it has on the build host.
+
+**Example:**
+
+```bash
+# Preview what would change on the board
+image-composer-tool deploy --host user@board --dry-run bkc/mtl-default.yml
+
+# Apply, then reboot the board
+image-composer-tool deploy --host user@board bkc/mtl-default.yml && ssh -t user@board sudo reboot
 ```
 
 ### Validate Command

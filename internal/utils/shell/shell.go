@@ -224,6 +224,7 @@ var commandMap = map[string][]string{
 	"sleep":              {"/usr/bin/sleep"},
 	"snap":               {"/usr/bin/snap"},
 	"sudo":               {"/usr/bin/sudo"},
+	"ssh":                {"/usr/bin/ssh"}, // deploy: copy to and run apply on a remote target
 	"swapon":             {"/usr/sbin/swapon", "/usr/bin/swapon"},
 	"swapoff":            {"/usr/sbin/swapoff", "/usr/bin/swapoff"},
 	"sync":               {"/usr/bin/sync"},
@@ -1004,6 +1005,25 @@ func (d *DefaultExecutor) ExecCmdSilentWithInput(inputStr string, cmdStr string,
 		return string(output), fmt.Errorf("failed to exec command: %w", err)
 	}
 	return string(output), nil
+}
+
+// ExecCmdInteractive runs an allowlisted host command attached to this
+// process's terminal. Unlike the other runners it inherits stdin, stdout and
+// stderr and stays in the terminal's foreground process group, so a program
+// such as ssh can prompt for a password and its output streams live. Pipelines
+// fail if any stage fails. It never prepends sudo; it is meant for user-facing
+// commands such as deploy, not for build steps.
+func ExecCmdInteractive(cmdStr string) error {
+	fullCmdStr, err := GetFullCmdStr(cmdStr, false, HostPath, nil)
+	if err != nil {
+		return fmt.Errorf("failed to get full command string: %w", err)
+	}
+	cmd := exec.Command("bash", "-o", "pipefail", "-c", fullCmdStr)
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("command failed: %w", err)
+	}
+	return nil
 }
 
 // Convenience functions for backward compatibility
