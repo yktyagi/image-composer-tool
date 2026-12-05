@@ -23,6 +23,7 @@ var (
 	deployPort     int    // --port: SSH port (0 = ssh default)
 	deployIdentity string // --identity: SSH private key file
 	deployDryRun   bool   // --dry-run: passed to the remote apply
+	deployClean    bool   // --clean-cache: passed to the remote apply
 
 	// deployRun and deployExecutable are seams so tests can run without SSH.
 	deployRun        = shell.ExecCmdInteractive
@@ -57,6 +58,8 @@ SSH access, sudo and tar. See "apply" for what is changed on the target;
 	deployCmd.Flags().StringVarP(&deployIdentity, "identity", "i", "", "SSH private key file")
 	deployCmd.Flags().BoolVar(&deployDryRun, "dry-run", false,
 		"Run apply --dry-run on the target: show the plan without modifying it")
+	deployCmd.Flags().BoolVar(&deployClean, "clean-cache", false,
+		"Run apply --clean-cache on the target: delete its downloaded packages first")
 	return deployCmd
 }
 
@@ -90,6 +93,9 @@ func executeDeploy(_ *cobra.Command, args []string) (err error) {
 	apply := "cd " + deployRemoteDir + " && sudo -E ./image-composer-tool --config image-composer-tool.yml apply "
 	if deployDryRun {
 		apply += "--dry-run "
+	}
+	if deployClean {
+		apply += "--clean-cache "
 	}
 	// -t gives sudo a terminal to prompt on and forwards Ctrl-C to the remote apply.
 	if err := deployRun(sshCmd + " -t " + shell.QuoteArg(apply+leaf)); err != nil {

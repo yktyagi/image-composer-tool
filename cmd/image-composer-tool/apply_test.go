@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -41,7 +42,7 @@ func runApplyCmd(t *testing.T, f *applyFakeProvider, asRoot bool, args ...string
 	}
 	t.Cleanup(func() {
 		initProvider, applyGeteuid = origProvider, origEuid
-		applyDryRun = false
+		applyDryRun, applyCleanCache = false, false
 	})
 
 	cmd := createApplyCommand()
@@ -209,5 +210,34 @@ func TestApply_RejectsReplaceKernel(t *testing.T) {
 	}
 	if p.preEntered {
 		t.Error("PreProcess ran; apply must reject replaceKernel first")
+	}
+}
+
+// TestApply_CleanCacheRemovesDownloadedPackages checks that --clean-cache empties
+// the package cache before the pipeline runs, and that without it the cache is kept.
+func TestApply_CleanCacheRemovesDownloadedPackages(t *testing.T) {
+	for _, clean := range []bool{false, true} {
+		t.Run(fmt.Sprintf("clean-cache=%v", clean), func(t *testing.T) {
+			restore, cacheDir, _ := configureTempGlobalCLI(t)
+			defer restore()
+			cached := filepath.Join(cacheDir, "pkgCache", "ubuntu-ubuntu24-amd64", "overlay", "bash_5.2_amd64.deb")
+			if err := os.MkdirAll(filepath.Dir(cached), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(cached, []byte("deb"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			args := []string{"--dry-run", createOverlayTestTemplate(t, "ubuntu", "ubuntu24", "x86_64")}
+			if clean {
+				args = append([]string{"--clean-cache"}, args...)
+			}
+			if _, err := runApplyCmd(t, &applyFakeProvider{}, true, args...); err != nil {
+				t.Fatalf("apply: %v", err)
+			}
+			_, err := os.Stat(cached)
+			if gone := os.IsNotExist(err); gone != clean {
+				t.Errorf("cached package removed = %v, want %v (stat err %v)", gone, clean, err)
+			}
+		})
 	}
 }

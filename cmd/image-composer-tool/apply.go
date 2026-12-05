@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 
+	"github.com/open-edge-platform/image-composer-tool/internal/cache"
 	"github.com/open-edge-platform/image-composer-tool/internal/config"
 	"github.com/open-edge-platform/image-composer-tool/internal/provider"
 	"github.com/open-edge-platform/image-composer-tool/internal/utils/runctx"
@@ -14,7 +15,8 @@ import (
 )
 
 var (
-	applyDryRun bool // --dry-run: inspect, resolve and preflight only; change nothing
+	applyDryRun     bool // --dry-run: inspect, resolve and preflight only; change nothing
+	applyCleanCache bool // --clean-cache: delete downloaded packages before resolving
 
 	// applyGeteuid is the seam for the root check so tests can run unprivileged.
 	applyGeteuid = os.Geteuid
@@ -47,6 +49,8 @@ plan and preflight result.`,
 	}
 	applyCmd.Flags().BoolVar(&applyDryRun, "dry-run", false,
 		"Inspect the system, resolve packages and run preflight checks, then stop without modifying the system")
+	applyCmd.Flags().BoolVar(&applyCleanCache, "clean-cache", false,
+		"Delete the downloaded packages in ICT's package cache first, so every package is downloaded again")
 	return applyCmd
 }
 
@@ -62,6 +66,11 @@ func executeApply(cmd *cobra.Command, args []string) error {
 	}
 	if applyGeteuid() != 0 {
 		return fmt.Errorf("apply modifies the running system and must be run as root (use sudo)")
+	}
+	if applyCleanCache {
+		if _, err := cache.Clean(cache.CleanOptions{CleanPackages: true}); err != nil {
+			return fmt.Errorf("cleaning the package cache: %w", err)
+		}
 	}
 	template.ApplyToHost = true
 	// Like build, hand the temp dir (GPG keys, repo metadata) back to the sudo user,

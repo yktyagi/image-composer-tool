@@ -61,7 +61,7 @@ func runDeployCmd(t *testing.T, failOn int, args ...string) (cmds []string, stag
 	}
 	t.Cleanup(func() {
 		deployRun, deployExecutable = origRun, origExe
-		deployHost, deployPort, deployIdentity, deployDryRun = "", 0, "", false
+		deployHost, deployPort, deployIdentity, deployDryRun, deployClean = "", 0, "", false, false
 	})
 	cmd := createDeployCommand()
 	cmd.SetArgs(args)
@@ -97,7 +97,7 @@ func TestDeploy_StagesChainAndRunsApply(t *testing.T) {
 	leaf := writeDeployChain(t, true, "  additionalFiles:\n    - local: files/motd\n      final: /etc/motd\n")
 	root := filepath.Dir(leaf)
 	cmds, staged, err := runDeployCmd(t, -1, "--host", "ict@board", "--port", "2222", "-i", "/keys/id",
-		"--dry-run", leaf)
+		"--dry-run", "--clean-cache", leaf)
 	if err != nil {
 		t.Fatalf("deploy: %v", err)
 	}
@@ -110,7 +110,7 @@ func TestDeploy_StagesChainAndRunsApply(t *testing.T) {
 		t.Errorf("copy command = %q, want tar ... %s", cmds[0], wantCopy)
 	}
 	wantApply := ssh + " -t 'cd ict-deploy && sudo -E ./image-composer-tool --config image-composer-tool.yml " +
-		"apply --dry-run templates/leaf.yml'"
+		"apply --dry-run --clean-cache templates/leaf.yml'"
 	if cmds[1] != wantApply {
 		t.Errorf("apply command = %q, want %q", cmds[1], wantApply)
 	}
