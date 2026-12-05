@@ -2035,3 +2035,35 @@ systemConfig:
 		t.Errorf("expected disk.maxSize with extends set to defer the mode check, got: %v", err)
 	}
 }
+
+// A layer with extends may inherit packageOperation, so the schema defers the
+// opt-in coupling for it. An empty or blank extends is no parent and must not
+// skip the check.
+func TestValidateUserTemplateJSON_OverlayPolicyCouplingAndExtends(t *testing.T) {
+	t.Parallel()
+	const tmpl = `{
+	%s
+	"image": {"name": "child", "version": "1.0"},
+	"target": {"os": "ubuntu", "dist": "ubuntu24", "arch": "x86_64", "imageType": "raw"},
+	"overlayPolicy": {"allowKernelUpgrade": true}
+}`
+	tests := []struct {
+		name    string
+		extends string
+		wantErr bool
+	}{
+		{name: "extends a parent", extends: `"extends": "common.yml",`},
+		{name: "no extends", wantErr: true},
+		{name: "empty extends", extends: `"extends": "",`, wantErr: true},
+		{name: "blank extends", extends: `"extends": "  ",`, wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			err := ValidateUserTemplateJSON([]byte(fmt.Sprintf(tmpl, tt.extends)))
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("ValidateUserTemplateJSON() error = %v, want error %v", err, tt.wantErr)
+			}
+		})
+	}
+}

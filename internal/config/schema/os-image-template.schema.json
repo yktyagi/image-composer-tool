@@ -892,6 +892,10 @@
           "additionalProperties": false
         }
       },
+      "additionalProperties": false
+    },
+    "OverlayPolicyCoupling": {
+      "description": "Opt-ins that require packageOperation 'additive-and-upgrade'. Checked on the merged template, and on a single template layer only when it has no `extends` (a layer may inherit packageOperation from its parent).",
       "allOf": [
         {
           "if": { "properties": { "allowDowngrade": { "const": true } }, "required": ["allowDowngrade"] },
@@ -909,8 +913,7 @@
           "if": { "required": ["replaceKernel"] },
           "then": { "properties": { "packageOperation": { "const": "additive-and-upgrade" } }, "required": ["packageOperation"] }
         }
-      ],
-      "additionalProperties": false
+      ]
     },
     "PackageRepository": {
       "type": "object",
@@ -1125,6 +1128,9 @@
               }
             }
           }
+        },
+        {
+          "properties": { "overlayPolicy": { "$ref": "#/$defs/OverlayPolicyCoupling" } }
         }
       ]
     },
@@ -1231,6 +1237,10 @@
               }
             }
           }
+        },
+        {
+          "if": { "properties": { "extends": { "pattern": "\\S" } }, "required": ["extends"] },
+          "else": { "properties": { "overlayPolicy": { "$ref": "#/$defs/OverlayPolicyCoupling" } } }
         }
       ]
     }
