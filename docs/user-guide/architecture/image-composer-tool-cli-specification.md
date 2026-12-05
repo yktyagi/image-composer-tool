@@ -398,7 +398,9 @@ and `tar`. A Debian or Ubuntu target also needs `dpkg-dev` when the template has
 them with `dpkg-scanpackages` and does not install it. The generated global configuration keeps the local log level and
 worker count, and a log file you configured is written to `~/ict-deploy/logs`
 under the same name; `ai` and `oep_installer` settings are not copied. The package
-cache stays in `~/ict-deploy/cache` on the target; `--clean-cache` empties it first. Ctrl-C is passed to the remote `apply`, which stops as described in
+cache stays in `~/ict-deploy/cache` on the target and, for Debian and Ubuntu
+targets, the next deploy reuses the packages already downloaded there;
+`--clean-cache` empties it first. Ctrl-C is passed to the remote `apply`, which stops as described in
 [Build cancellation](#build-cancellation). `deploy` returns the remote
 `apply`'s result. Reboot the target to activate kernel, initramfs or GRUB
 changes.

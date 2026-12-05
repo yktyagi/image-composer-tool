@@ -91,9 +91,15 @@ var (
 
 	isDebPackageCacheOutdatedFunc = isDebPackageCacheOutdated
 	clearDebPackageCacheFunc      = clearDebPackageCache
+	downloadAndVerifyFunc         = downloadAndVerify
 )
 
 const urlExistenceCacheFileName = "url_exists_cache.json"
+
+// errDebVerification marks a Validate failure: a package did not match its
+// repository checksum.
+var errDebVerification = errors.New("package verification failed")
+
 const packageListURLCacheFileName = "package_list_url_cache.json"
 
 func urlExistenceCacheFilePath() string {
@@ -1091,11 +1097,31 @@ func Validate(destDir string, downloadPkgList []string) error {
 	results := VerifyDEBs(debPaths, checksumMap, 4)
 	log.Infof("Debian verification took %s", time.Since(start))
 
-	// Check results
+	// Check results. Remove every bad file so a later download fetches it again
+	// instead of finding it in the cache.
+	var firstErr error
+	var rmErrs []error
+	failed := 0
 	for _, r := range results {
-		if !r.OK {
-			return fmt.Errorf("deb %s failed verification: %w", r.Path, r.Error)
+		if r.OK {
+			continue
 		}
+		failed++
+		if firstErr == nil {
+			firstErr = fmt.Errorf("deb %s failed verification: %w", r.Path, r.Error)
+		}
+		if rmErr := os.Remove(r.Path); rmErr != nil && !os.IsNotExist(rmErr) {
+			rmErrs = append(rmErrs, rmErr)
+		}
+	}
+	if len(rmErrs) > 0 {
+		// Not errDebVerification: the bad files are still in the cache, so a
+		// download retry would find and fail on them again.
+		return fmt.Errorf("%d package(s) failed verification; %d could not be removed from the cache "+
+			"(remove them manually): %w; first failure: %w", failed, len(rmErrs), errors.Join(rmErrs...), firstErr)
+	}
+	if failed > 0 {
+		return fmt.Errorf("%w: %d package(s) removed from the cache, first: %w", errDebVerification, failed, firstErr)
 	}
 	log.Info("all DEBs verified successfully")
 
@@ -1326,10 +1352,70 @@ func DownloadPackagesComplete(pkgList []string, destDir, dotFile string, pkgSour
 	return downloadPackagesComplete(pkgList, destDir, dotFile, pkgSources, systemRootsOnly, false)
 }
 
+// DownloadPackagesReusingCache is DownloadPackagesComplete for a download
+// directory that is kept between runs. Unlike DownloadPackagesComplete it takes no
+// package sources and no system-roots-only filter: it resolves with neither. When
+// some resolved packages are missing from destDir it downloads only those,
+// instead of clearing destDir and resolving again, and it verifies every returned
+// package against the repository checksums, including ones that were already
+// cached.
+// A cached file that fails verification is removed and downloaded again once.
+func DownloadPackagesReusingCache(pkgList []string, destDir, dotFile string) ([]string, []ospackage.PackageInfo, error) {
+	files, infos, err := downloadAndVerifyFunc(pkgList, destDir, dotFile)
+	if errors.Is(err, errDebVerification) {
+		logger.Logger().Warnf("%v; downloading them again", err)
+		files, infos, err = downloadAndVerifyFunc(pkgList, destDir, dotFile)
+	}
+	return files, infos, err
+}
+
+func downloadAndVerify(pkgList []string, destDir, dotFile string) ([]string, []ospackage.PackageInfo, error) {
+	// A cache check that finds the directory out of date must not clear it and
+	// resolve again: the overlay cache is kept, and the caller downloads only what
+	// is missing, so the clear-and-resolve-again retry is disabled.
+	const disableCacheClearRetry = true
+	files, infos, err := downloadPackagesComplete(pkgList, destDir, dotFile, nil, false, disableCacheClearRetry)
+	if err != nil {
+		return nil, nil, err
+	}
+	// Validate matches by file name, so a path here would make it verify nothing.
+	names := make([]string, len(files))
+	for i, f := range files {
+		names[i] = filepath.Base(f)
+	}
+	if err := requireDownloaded(destDir, names); err != nil {
+		return nil, nil, err
+	}
+	if err := Validate(destDir, names); err != nil {
+		return nil, nil, fmt.Errorf("verifying packages: %w", err)
+	}
+	return files, infos, nil
+}
+
+// requireDownloaded fails with errDebVerification if a package the download
+// reported is not in destDir. Validate only checks the files it finds, so a
+// missing one would otherwise pass unverified.
+func requireDownloaded(destDir string, files []string) error {
+	var missing []string
+	for _, name := range files {
+		if _, err := os.Stat(filepath.Join(destDir, filepath.Base(name))); os.IsNotExist(err) {
+			missing = append(missing, filepath.Base(name))
+		} else if err != nil {
+			return fmt.Errorf("checking downloaded package %s: %w", filepath.Base(name), err)
+		}
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("%w: %d package(s) missing from %s after download, first: %s",
+			errDebVerification, len(missing), destDir, missing[0])
+	}
+	return nil
+}
+
 func handleDebCacheRetry(
 	requiredPackages []string,
+	resolved []ospackage.PackageInfo,
 	absDestDir string,
-	retriedAfterCacheClear bool,
+	disableCacheClearRetry bool,
 	retryFunc func() ([]string, []ospackage.PackageInfo, error),
 ) ([]string, []ospackage.PackageInfo, bool, error) {
 	log := logger.Logger()
@@ -1342,6 +1428,12 @@ func handleDebCacheRetry(
 
 	if !cacheOutdated {
 		log.Infof("DEB package cache is up-to-date; all %d resolved packages are available locally", len(requiredPackages))
+		if disableCacheClearRetry {
+			// A caller that disabled the cache-clear retry (the overlay reuse
+			// path) gets the records this run just resolved, as after a download:
+			// rebuilding them from the cache can drop dependency and Breaks data.
+			return cachedFiles, resolved, true, nil
+		}
 		return cachedFiles, buildDebPackageInfosFromCache(absDestDir, cachedFiles), true, nil
 	}
 
@@ -1350,8 +1442,8 @@ func handleDebCacheRetry(
 	}
 
 	log.Infof("DEB package cache is outdated; missing required packages: %v", missingRequired)
-	if retriedAfterCacheClear {
-		log.Infof("DEB package cache remained outdated after retry; continuing with package download")
+	if disableCacheClearRetry {
+		log.Infof("DEB package cache is outdated and will not be cleared again; continuing with package download")
 		return nil, nil, false, nil
 	}
 
@@ -1365,7 +1457,7 @@ func handleDebCacheRetry(
 	return pkgs, infos, true, err
 }
 
-func downloadPackagesComplete(pkgList []string, destDir, dotFile string, pkgSources map[string]config.PackageSource, systemRootsOnly bool, retriedAfterCacheClear bool) ([]string, []ospackage.PackageInfo, error) {
+func downloadPackagesComplete(pkgList []string, destDir, dotFile string, pkgSources map[string]config.PackageSource, systemRootsOnly bool, disableCacheClearRetry bool) ([]string, []ospackage.PackageInfo, error) {
 	var downloadPkgList []string
 
 	log := logger.Logger()
@@ -1437,6 +1529,18 @@ func downloadPackagesComplete(pkgList []string, destDir, dotFile string, pkgSour
 	}
 	log.Infof("sorted %d packages for installation", len(sorted_pkgs))
 
+	// If a dot file is specified, generate the dependency graph. This comes before
+	// the cache check so a run served from the cache writes it too.
+	if dotFile != "" {
+		graphPkgs := needed
+		if systemRootsOnly {
+			graphPkgs = dotfilter.FilterPackagesForDot(needed, pkgSources, true)
+		}
+		if err := GenerateDot(graphPkgs, dotFile, pkgSources); err != nil {
+			log.Debugf("generating dot file: %v", err)
+		}
+	}
+
 	if len(sorted_pkgs) > 0 {
 		// Key the cache check on the exact .deb file name (which carries the
 		// version) so a cached older version of a package is not mistaken for
@@ -1448,25 +1552,15 @@ func downloadPackagesComplete(pkgList []string, destDir, dotFile string, pkgSour
 
 		handledPkgList, handledInfos, handled, handledErr := handleDebCacheRetry(
 			requiredPackages,
+			needed,
 			absDestDir,
-			retriedAfterCacheClear,
+			disableCacheClearRetry,
 			func() ([]string, []ospackage.PackageInfo, error) {
 				return downloadPackagesComplete(pkgList, destDir, dotFile, pkgSources, systemRootsOnly, true)
 			},
 		)
 		if handled {
 			return handledPkgList, handledInfos, handledErr
-		}
-	}
-
-	// If a dot file is specified, generate the dependency graph
-	if dotFile != "" {
-		graphPkgs := needed
-		if systemRootsOnly {
-			graphPkgs = dotfilter.FilterPackagesForDot(needed, pkgSources, true)
-		}
-		if err := GenerateDot(graphPkgs, dotFile, pkgSources); err != nil {
-			log.Debugf("generating dot file: %w", err)
 		}
 	}
 

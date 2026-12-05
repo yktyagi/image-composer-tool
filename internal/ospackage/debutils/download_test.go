@@ -1,7 +1,10 @@
 package debutils
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -2077,6 +2080,13 @@ func TestDownloadPackagesComplete(t *testing.T) {
 			}
 
 			downloadList, packageInfos, err := DownloadPackagesComplete(tt.pkgList, tempDir, "", nil, false)
+			if tt.expectError {
+				// DownloadPackagesReusingCache shares the pipeline, so it fails the same way.
+				if _, _, reuseErr := DownloadPackagesReusingCache(tt.pkgList, t.TempDir(), ""); reuseErr == nil ||
+					!strings.Contains(reuseErr.Error(), tt.errorContains) {
+					t.Errorf("DownloadPackagesReusingCache err = %v, want it to contain %q", reuseErr, tt.errorContains)
+				}
+			}
 
 			if tt.expectError {
 				if err == nil {
@@ -2152,6 +2162,7 @@ func TestHandleDebCacheRetry(t *testing.T) {
 
 			gotDownloads, gotInfos, handled, err := handleDebCacheRetry(
 				[]string{"pkg-a"},
+				nil,
 				t.TempDir(),
 				tt.retried,
 				func() ([]string, []ospackage.PackageInfo, error) {
@@ -2188,6 +2199,82 @@ func TestHandleDebCacheRetry(t *testing.T) {
 				if len(gotInfos) != 0 {
 					t.Fatalf("package info length = %d, want 0", len(gotInfos))
 				}
+			}
+		})
+	}
+}
+
+func TestDownloadPackagesReusingCache_RetriesVerificationOnce(t *testing.T) {
+	orig := downloadAndVerifyFunc
+	t.Cleanup(func() { downloadAndVerifyFunc = orig })
+
+	verifyErr := errors.Join(errDebVerification, errors.New("1 package(s) removed from the cache"))
+	otherErr := errors.New("resolving packages: boom")
+	tests := []struct {
+		name      string
+		results   []error
+		wantCalls int
+		wantErr   error
+	}{
+		{name: "all verified first time", results: []error{nil}, wantCalls: 1},
+		{name: "bad file is downloaded again once", results: []error{verifyErr, nil}, wantCalls: 2},
+		{name: "second verification fails", results: []error{verifyErr, verifyErr}, wantCalls: 2,
+			wantErr: errDebVerification},
+		{name: "other errors are not retried", results: []error{otherErr}, wantCalls: 1, wantErr: otherErr},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			calls := 0
+			downloadAndVerifyFunc = func([]string, string, string) ([]string, []ospackage.PackageInfo, error) {
+				if calls >= len(tt.results) {
+					t.Fatalf("unexpected verify attempt %d, want at most %d", calls+1, len(tt.results))
+				}
+				err := tt.results[calls]
+				calls++
+				return []string{"a_1_amd64.deb"}, []ospackage.PackageInfo{{Name: "a"}}, err
+			}
+			_, _, err := DownloadPackagesReusingCache([]string{"a"}, t.TempDir(), "")
+			if calls != tt.wantCalls {
+				t.Errorf("verify attempts = %d, want %d", calls, tt.wantCalls)
+			}
+			if !errors.Is(err, tt.wantErr) {
+				t.Errorf("error = %v, want %v", err, tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestHandleDebCacheRetryUpToDateInfos(t *testing.T) {
+	origCacheOutdatedFunc := isDebPackageCacheOutdatedFunc
+	t.Cleanup(func() { isDebPackageCacheOutdatedFunc = origCacheOutdatedFunc })
+	isDebPackageCacheOutdatedFunc = func([]string, string) (bool, []string, []string, error) {
+		return false, nil, []string{"pkg-a_1.0_amd64.deb"}, nil
+	}
+	resolved := []ospackage.PackageInfo{{
+		Name: "pkg-a", Version: "1.0", Breaks: []string{"pkg-b (<< 2)"}, RequiresVer: []string{"libc6 (>= 2.31)"},
+	}}
+
+	tests := []struct {
+		name       string
+		noRetry    bool
+		wantBreaks int
+	}{
+		{name: "rebuilds records from the cache when a retry is allowed", noRetry: false, wantBreaks: 0},
+		{name: "returns the resolved records when no retry is allowed", noRetry: true, wantBreaks: 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, infos, handled, err := handleDebCacheRetry([]string{"pkg-a_1.0_amd64.deb"}, resolved, t.TempDir(), tt.noRetry,
+				func() ([]string, []ospackage.PackageInfo, error) {
+					t.Fatal("retry must not run when the cache is up to date")
+					return nil, nil, nil
+				})
+			if err != nil || !handled || len(infos) != 1 {
+				t.Fatalf("handleDebCacheRetry() = %d infos, handled=%v, err=%v; want 1 info, handled, nil",
+					len(infos), handled, err)
+			}
+			if len(infos[0].Breaks) != tt.wantBreaks {
+				t.Errorf("Breaks = %v, want %d entries", infos[0].Breaks, tt.wantBreaks)
 			}
 		})
 	}
@@ -2719,5 +2806,93 @@ func TestParseDebFileName_DecodesEpoch(t *testing.T) {
 			t.Errorf("parseDebFileName(%q) = (%q, %q), want (%q, %q)",
 				tc.file, name, version, tc.wantName, tc.wantVersion)
 		}
+	}
+}
+
+// TestValidate_RemovesEveryBadFile checks that Validate removes all files that
+// fail verification, keeps the good ones, and reports errDebVerification so
+// DownloadPackagesReusingCache can download the removed files again.
+func TestValidate_RemovesEveryBadFile(t *testing.T) {
+	origPkgChecksum := PkgChecksum
+	t.Cleanup(func() { PkgChecksum = origPkgChecksum })
+
+	dir := t.TempDir()
+	good := []byte("good deb")
+	sum := sha256.Sum256(good)
+	files := map[string][]byte{"good.deb": good, "bad1.deb": []byte("x"), "bad2.deb": []byte("y")}
+	PkgChecksum = nil
+	for name, content := range files {
+		if err := os.WriteFile(filepath.Join(dir, name), content, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		PkgChecksum = append(PkgChecksum, pkgChecksum{Name: name, Checksum: hex.EncodeToString(sum[:])})
+	}
+
+	err := Validate(dir, []string{"good.deb", "bad1.deb", "bad2.deb"})
+	if !errors.Is(err, errDebVerification) {
+		t.Fatalf("Validate err = %v, want errDebVerification", err)
+	}
+	if !strings.Contains(err.Error(), "2 package(s) removed") {
+		t.Errorf("Validate err = %v, want it to report 2 removed packages", err)
+	}
+	left, globErr := filepath.Glob(filepath.Join(dir, "*.deb"))
+	if globErr != nil {
+		t.Fatalf("listing %s: %v", dir, globErr)
+	}
+	if len(left) != 1 || filepath.Base(left[0]) != "good.deb" {
+		t.Errorf("files left after Validate = %v, want only good.deb", left)
+	}
+}
+
+// TestValidate_ReportsFilesItCannotRemove checks that a bad file Validate cannot
+// delete is reported, and not as errDebVerification, so a retry that would find
+// the same file is not attempted.
+func TestValidate_ReportsFilesItCannotRemove(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can remove files from a read-only directory")
+	}
+	origPkgChecksum := PkgChecksum
+	t.Cleanup(func() { PkgChecksum = origPkgChecksum })
+
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "bad.deb"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	PkgChecksum = []pkgChecksum{{Name: "bad.deb", Checksum: "wrong"}}
+	if err := os.Chmod(dir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.Chmod(dir, 0o755); err != nil {
+			t.Errorf("restoring permissions on %s: %v", dir, err)
+		}
+	})
+
+	err := Validate(dir, []string{"bad.deb"})
+	if err == nil || errors.Is(err, errDebVerification) {
+		t.Fatalf("Validate err = %v, want an error that is not errDebVerification", err)
+	}
+	if !strings.Contains(err.Error(), "could not be removed from the cache") {
+		t.Errorf("Validate err = %v, want it to say the file could not be removed", err)
+	}
+}
+
+// TestRequireDownloaded checks that a package reported as downloaded but absent
+// from the destination is reported as errDebVerification, which makes
+// DownloadPackagesReusingCache download it again.
+func TestRequireDownloaded(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "a.deb"), []byte("a"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := requireDownloaded(dir, []string{"a.deb"}); err != nil {
+		t.Errorf("requireDownloaded with every file present: %v", err)
+	}
+	err := requireDownloaded(dir, []string{"a.deb", "gone.deb"})
+	if !errors.Is(err, errDebVerification) {
+		t.Fatalf("err = %v, want errDebVerification", err)
+	}
+	if !strings.Contains(err.Error(), "gone.deb") {
+		t.Errorf("err = %v, want it to name gone.deb", err)
 	}
 }
