@@ -264,6 +264,7 @@ sudo image-composer-tool apply [flags] TEMPLATE_FILE
 | Flag | Description |
 | ---- | ----------- |
 | `--dry-run` | Inspect the running system, resolve packages and run the overlay preflight checks, then stop. Prints the planned package changes. The system is not modified; packages are downloaded into the ICT cache only. |
+| `--clean-cache` | Delete the downloaded packages in the ICT package cache before resolving, so every package is downloaded again. Same as running `image-composer-tool cache clean --packages` first. |
 
 **Description:**
 
@@ -352,6 +353,7 @@ image-composer-tool deploy --host [USER@]HOST [flags] TEMPLATE_FILE
 | `--port PORT` | SSH port on the target. Default: the `ssh` default. |
 | `-i, --identity FILE` | SSH private key file. |
 | `--dry-run` | Run `apply --dry-run` on the target. The target is not modified. |
+| `--clean-cache` | Run `apply --clean-cache` on the target: delete the packages cached in `~/ict-deploy/cache` before resolving. |
 
 **Description:**
 
@@ -396,7 +398,7 @@ and `tar`. A Debian or Ubuntu target also needs `dpkg-dev` when the template has
 them with `dpkg-scanpackages` and does not install it. The generated global configuration keeps the local log level and
 worker count, and a log file you configured is written to `~/ict-deploy/logs`
 under the same name; `ai` and `oep_installer` settings are not copied. The package
-cache stays in `~/ict-deploy/cache` on the target. Ctrl-C is passed to the remote `apply`, which stops as described in
+cache stays in `~/ict-deploy/cache` on the target; `--clean-cache` empties it first. Ctrl-C is passed to the remote `apply`, which stops as described in
 [Build cancellation](#build-cancellation). `deploy` returns the remote
 `apply`'s result. Reboot the target to activate kernel, initramfs or GRUB
 changes.

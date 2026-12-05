@@ -354,6 +354,10 @@ sudo image-composer-tool apply my-overlay.yml && sudo reboot
 installed there (see [Installation](installation.md)), or copied there by
 `deploy` (see below).
 
+`apply` downloads packages into the ICT package cache on the board. Add
+`--clean-cache` to delete the cached packages first and download everything
+again.
+
 `apply` changes the machine it runs on, so run it only on the board you mean
 to update, not on a build host. See the
 [Apply Command](../architecture/image-composer-tool-cli-specification.md#apply-command)
