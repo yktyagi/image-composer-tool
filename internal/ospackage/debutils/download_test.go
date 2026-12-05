@@ -1,7 +1,10 @@
 package debutils
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -2077,6 +2080,13 @@ func TestDownloadPackagesComplete(t *testing.T) {
 			}
 
 			downloadList, packageInfos, err := DownloadPackagesComplete(tt.pkgList, tempDir, "", nil, false)
+			if tt.expectError {
+				// DownloadPackagesReusingCache shares the pipeline, so it fails the same way.
+				if _, _, reuseErr := DownloadPackagesReusingCache(tt.pkgList, tempDir, ""); reuseErr == nil ||
+					!strings.Contains(reuseErr.Error(), tt.errorContains) {
+					t.Errorf("DownloadPackagesReusingCache err = %v, want it to contain %q", reuseErr, tt.errorContains)
+				}
+			}
 
 			if tt.expectError {
 				if err == nil {
@@ -2719,5 +2729,86 @@ func TestParseDebFileName_DecodesEpoch(t *testing.T) {
 			t.Errorf("parseDebFileName(%q) = (%q, %q), want (%q, %q)",
 				tc.file, name, version, tc.wantName, tc.wantVersion)
 		}
+	}
+}
+
+// TestValidate_RemovesEveryBadFile checks that Validate removes all files that
+// fail verification, keeps the good ones, and reports errDebVerification so
+// DownloadPackagesReusingCache can download the removed files again.
+func TestValidate_RemovesEveryBadFile(t *testing.T) {
+	origPkgChecksum := PkgChecksum
+	t.Cleanup(func() { PkgChecksum = origPkgChecksum })
+
+	dir := t.TempDir()
+	good := []byte("good deb")
+	sum := sha256.Sum256(good)
+	files := map[string][]byte{"good.deb": good, "bad1.deb": []byte("x"), "bad2.deb": []byte("y")}
+	PkgChecksum = nil
+	for name, content := range files {
+		if err := os.WriteFile(filepath.Join(dir, name), content, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		PkgChecksum = append(PkgChecksum, pkgChecksum{Name: name, Checksum: hex.EncodeToString(sum[:])})
+	}
+
+	err := Validate(dir, []string{"good.deb", "bad1.deb", "bad2.deb"})
+	if !errors.Is(err, errDebVerification) {
+		t.Fatalf("Validate err = %v, want errDebVerification", err)
+	}
+	if !strings.Contains(err.Error(), "2 package(s) removed") {
+		t.Errorf("Validate err = %v, want it to report 2 removed packages", err)
+	}
+	left, _ := filepath.Glob(filepath.Join(dir, "*.deb"))
+	if len(left) != 1 || filepath.Base(left[0]) != "good.deb" {
+		t.Errorf("files left after Validate = %v, want only good.deb", left)
+	}
+}
+
+// TestValidate_ReportsFilesItCannotRemove checks that a bad file Validate cannot
+// delete is reported, and not as errDebVerification, so a retry that would find
+// the same file is not attempted.
+func TestValidate_ReportsFilesItCannotRemove(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can remove files from a read-only directory")
+	}
+	origPkgChecksum := PkgChecksum
+	t.Cleanup(func() { PkgChecksum = origPkgChecksum })
+
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "bad.deb"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	PkgChecksum = []pkgChecksum{{Name: "bad.deb", Checksum: "wrong"}}
+	if err := os.Chmod(dir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o755) })
+
+	err := Validate(dir, []string{"bad.deb"})
+	if err == nil || errors.Is(err, errDebVerification) {
+		t.Fatalf("Validate err = %v, want an error that is not errDebVerification", err)
+	}
+	if !strings.Contains(err.Error(), "could not be removed from the cache") {
+		t.Errorf("Validate err = %v, want it to say the file could not be removed", err)
+	}
+}
+
+// TestRequireDownloaded checks that a package reported as downloaded but absent
+// from the destination is reported as errDebVerification, which makes
+// DownloadPackagesReusingCache download it again.
+func TestRequireDownloaded(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "a.deb"), []byte("a"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := requireDownloaded(dir, []string{"a.deb"}); err != nil {
+		t.Errorf("requireDownloaded with every file present: %v", err)
+	}
+	err := requireDownloaded(dir, []string{"a.deb", "gone.deb"})
+	if !errors.Is(err, errDebVerification) {
+		t.Fatalf("err = %v, want errDebVerification", err)
+	}
+	if !strings.Contains(err.Error(), "gone.deb") {
+		t.Errorf("err = %v, want it to name gone.deb", err)
 	}
 }
