@@ -522,3 +522,31 @@ func TestQuoteArgNeutralizesExpansion(t *testing.T) {
 		}
 	}
 }
+
+func TestExecCmdInteractive(t *testing.T) {
+	tests := []struct {
+		name    string
+		cmd     string
+		wantErr string // substring; empty means success
+	}{
+		{name: "allowlisted command", cmd: "ls / | tail -n 1"},
+		{name: "pipeline fails if an early stage fails", cmd: "ls /nonexistent-ict-path | tail -n 1",
+			wantErr: "command failed"},
+		{name: "command not in the allowlist", cmd: "nc -l 1234", wantErr: "not found in commandMap"},
+		{name: "non-allowlisted stage of a pipeline", cmd: "ls / | nc host 1", wantErr: "not found in commandMap"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := shell.ExecCmdInteractive(tt.cmd)
+			if tt.wantErr == "" {
+				if err != nil {
+					t.Fatalf("ExecCmdInteractive(%q): %v", tt.cmd, err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("ExecCmdInteractive(%q) err = %v, want it to contain %q", tt.cmd, err, tt.wantErr)
+			}
+		})
+	}
+}
