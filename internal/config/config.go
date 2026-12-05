@@ -221,6 +221,15 @@ type OverlayPolicy struct {
 
 	AllowDowngrade bool `yaml:"allowDowngrade,omitempty"`
 
+	// AllowKernelUpgrade permits upgrading an already-installed kernel image package
+	// in place to a newer version of the same package name (e.g. a weekly
+	// linux-image-<x>-intel refresh), matching an `apt-get install <kernel>=<ver>`
+	// platform script. The GRUB config is regenerated afterwards, so it is only
+	// supported on a GRUB2 baseline and requires packageOperation
+	// "additive-and-upgrade". Kernel removal stays blocked; see ReplaceKernel for a
+	// full kernel swap.
+	AllowKernelUpgrade bool `yaml:"allowKernelUpgrade,omitempty"`
+
 	// AllowUpgrade gates whether preflight permits upgrading a baseline package
 	// to a newer version. It is intentionally
 	// NOT a YAML field (the schema rejects it via additionalProperties:false);
@@ -1955,6 +1964,10 @@ func (p *OverlayPolicy) validate() error {
 	}
 	if p.AllowDowngrade && op != OverlayPackageOpAdditiveAndUpgrade {
 		return fmt.Errorf("overlayPolicy.allowDowngrade requires packageOperation %q (got %q)",
+			OverlayPackageOpAdditiveAndUpgrade, op)
+	}
+	if p.AllowKernelUpgrade && op != OverlayPackageOpAdditiveAndUpgrade {
+		return fmt.Errorf("overlayPolicy.allowKernelUpgrade requires packageOperation %q (got %q)",
 			OverlayPackageOpAdditiveAndUpgrade, op)
 	}
 	// Package removal is a strictly more invasive operation than an in-place
