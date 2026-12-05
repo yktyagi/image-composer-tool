@@ -16,6 +16,7 @@ command reference, see the
     - [Baseline RAW vs Overlay RAW](#baseline-raw-vs-overlay-raw)
     - [SBOM Comparison (Complete SBOM)](#sbom-comparison-complete-sbom)
     - [Delta SBOM: Optional Quick-Change View](#delta-sbom-optional-quick-change-view)
+  - [Applying a Template to a Running System](#applying-a-template-to-a-running-system)
   - [Validating a Template](#validating-a-template)
   - [Resolving a Template](#resolving-a-template)
     - [Debugging an Extends Chain](#debugging-an-extends-chain)
@@ -99,6 +100,7 @@ Substitute the path that matches your setup.
 
 ```bash
 image-composer-tool build         # Build an image from a template
+image-composer-tool apply         # Apply an overlay template to the running system
 image-composer-tool validate      # Validate a template without building
 image-composer-tool resolve       # Print the merged template YAML for debugging
 image-composer-tool inspect       # Inspect a raw image's structure
@@ -328,6 +330,30 @@ echo '{"packages":[]}' > empty.spdx.json
 
 For an authoritative before/after picture of the image, prefer the **complete**
 SBOM comparison above; the delta is a shortcut, not a replacement.
+
+## Applying a Template to a Running System
+
+`apply` installs an overlay-mode template directly on the board it runs on,
+instead of building an image. The running system is the baseline, so you do not
+need to rebuild and reflash an image for every update. The same template still
+works with `build` to produce a full image.
+
+```bash
+# Preview the package changes (does not modify the system)
+sudo image-composer-tool apply --dry-run my-overlay.yml
+
+# Apply, then reboot to use the new kernel, initramfs and GRUB settings
+sudo image-composer-tool apply my-overlay.yml
+sudo reboot
+```
+
+`apply` runs on the board itself, so `image-composer-tool` must already be
+installed there (see [Installation](installation.md)).
+
+`apply` changes the machine it runs on, so run it only on the board you mean
+to update, not on a build host. See the
+[Apply Command](../architecture/image-composer-tool-cli-specification.md#apply-command)
+for what it does and does not do.
 
 ## Validating a Template
 
