@@ -234,7 +234,8 @@ Rules the loader enforces:
   `url`. A `url` must be `https`.
 - `overlayPolicy` is only allowed when `mode` is `overlay`. Because `mode`
   defaults to `create`, a template that sets `overlayPolicy` without a
-  `baseline` is rejected.
+  `baseline` is rejected — unless it `extends:` a template that is in overlay
+  mode, so a per-platform child can declare just its own `overlayPolicy` fields.
 - Overlay is additive by default: packages are added, never removed or
   downgraded, and a conflict fails the preflight gate. `packageOperation:
   additive-and-upgrade` also permits upgrading a present baseline package, and

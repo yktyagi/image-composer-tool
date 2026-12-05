@@ -78,7 +78,7 @@ func TestOverlayPolicyAllowDowngrade(t *testing.T) {
 			var policy OverlayPolicy
 			err := yaml.Unmarshal([]byte(entry.policy), &policy)
 			if err == nil {
-				err = policy.validate()
+				err = policy.validate(true)
 			}
 			if (err != nil) != entry.wantErr {
 				t.Fatalf("validate(%s) = %v, wantErr %v", entry.policy, err, entry.wantErr)
@@ -661,7 +661,7 @@ func TestOverlayPolicyDerivesAllowUpgrade(t *testing.T) {
 	}
 	for _, c := range cases {
 		p := &OverlayPolicy{PackageOperation: c.op}
-		if err := p.validate(); err != nil {
+		if err := p.validate(true); err != nil {
 			t.Fatalf("validate(%q): unexpected error %v", c.op, err)
 		}
 		if p.AllowUpgrade != c.want {
@@ -690,7 +690,7 @@ func TestOverlayPolicyAllowPackageRemovalRequiresUpgrade(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			p := &OverlayPolicy{PackageOperation: c.op, AllowPackageRemoval: c.removal}
-			err := p.validate()
+			err := p.validate(true)
 			if c.wantErr {
 				if err == nil {
 					t.Fatalf("expected validate() to reject allowPackageRemoval under %q", c.op)
@@ -728,7 +728,7 @@ func TestOverlayPolicyValidatesKernelCmdline(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			p := &OverlayPolicy{KernelCmdline: c.cmdline}
-			err := p.validate()
+			err := p.validate(true)
 			if c.wantErr && err == nil {
 				t.Errorf("kernelCmdline %q: expected error, got nil", c.cmdline)
 			}
@@ -761,7 +761,7 @@ func TestOverlayPolicyValidatesGrubDefault(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			p := &OverlayPolicy{GrubDefault: c.grubDefault}
-			err := p.validate()
+			err := p.validate(true)
 			if c.wantErr && err == nil {
 				t.Errorf("grubDefault %q: expected error, got nil", c.grubDefault)
 			}
@@ -801,7 +801,7 @@ func TestOverlayPolicyReplaceKernelValidation(t *testing.T) {
 			if c.set {
 				p.ReplaceKernel = &ReplaceKernel{Package: c.pkg}
 			}
-			err := p.validate()
+			err := p.validate(true)
 			if c.wantErr == "" {
 				if err != nil {
 					t.Fatalf("unexpected error: %v", err)
@@ -826,7 +826,7 @@ func TestOverlayPolicyReplaceKernelDoesNotRequireRemoval(t *testing.T) {
 		ReplaceKernel:    &ReplaceKernel{Package: "linux-image-6.11.0-1004-oem"},
 		// AllowPackageRemoval deliberately false.
 	}
-	if err := p.validate(); err != nil {
+	if err := p.validate(true); err != nil {
 		t.Fatalf("replaceKernel must not require allowPackageRemoval, got %v", err)
 	}
 }
@@ -857,7 +857,7 @@ func TestOverlayPolicyReplaceKernelAdditionalPackagesValidation(t *testing.T) {
 					AdditionalPackages: c.extra,
 				},
 			}
-			err := p.validate()
+			err := p.validate(true)
 			if c.wantErr == "" {
 				if err != nil {
 					t.Fatalf("unexpected error: %v", err)
@@ -896,7 +896,7 @@ func TestOverlayPolicyReplaceKernelEnableExtraModulesValidation(t *testing.T) {
 					EnableExtraModules: c.modules,
 				},
 			}
-			err := p.validate()
+			err := p.validate(true)
 			if c.wantErr == "" {
 				if err != nil {
 					t.Fatalf("unexpected error: %v", err)
