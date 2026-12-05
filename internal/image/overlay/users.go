@@ -28,6 +28,10 @@ var createUsersFn = imageos.CreateUsers
 // It reads the baseline's /etc/passwd through resolveInRoot so a symlinked passwd
 // stays confined to rootMount and cannot escape onto the host filesystem, mirroring
 // how readOSRelease reads os-release. A template declaring no users is a no-op.
+//
+// When template.ApplyToHost is set, users that already exist at rootMount are
+// instead removed from template.SystemConfig.Users (and logged), so only the
+// missing ones are validated and created.
 func ValidateOverlayUsers(template *config.ImageTemplate, rootMount string) error {
 	if template == nil {
 		return fmt.Errorf("overlay users: template cannot be nil")
@@ -40,11 +44,43 @@ func ValidateOverlayUsers(template *config.ImageTemplate, rootMount string) erro
 		return fmt.Errorf("overlay users: baseline root mount path cannot be empty")
 	}
 
+	// `apply` targets the running system, which may already carry the accounts a
+	// previous apply of the same template created. Leave those unchanged instead of
+	// rejecting the re-run; only the remaining users are validated and created.
+	if template.ApplyToHost {
+		if err := dropExistingUsers(template, rootMount); err != nil {
+			return err
+		}
+		if users = template.GetUsers(); len(users) == 0 {
+			return nil
+		}
+	}
+
 	if err := assertNoBaselineUserConflicts(users, rootMount); err != nil {
 		return err
 	}
 
 	log.Infof("Overlay users: %d requested user(s) validated against baseline; no conflicts", len(users))
+	return nil
+}
+
+// dropExistingUsers removes from the template every requested user that already
+// exists at rootMount, logging each one as left unchanged.
+func dropExistingUsers(template *config.ImageTemplate, rootMount string) error {
+	existing, err := readBaselineUsernames(rootMount)
+	if err != nil {
+		return fmt.Errorf("overlay users: failed to read account database: %w", err)
+	}
+	var keep []config.UserConfig
+	for _, u := range template.SystemConfig.Users {
+		if _, ok := existing[strings.TrimSpace(u.Name)]; ok {
+			log.Warnf("Overlay users: %q already exists on this system; leaving it unchanged "+
+				"(its password, groups and SSH keys are not updated)", u.Name)
+			continue
+		}
+		keep = append(keep, u)
+	}
+	template.SystemConfig.Users = keep
 	return nil
 }
 

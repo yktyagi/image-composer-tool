@@ -109,3 +109,33 @@ exit 100
 		t.Fatalf("expected retry loop to abort within 2s after cancel, took %s", elapsed)
 	}
 }
+
+func TestShouldRetryAptLock(t *testing.T) {
+	t.Parallel()
+	failed := errors.New("exit status 2")
+	tests := []struct {
+		name   string
+		cmd    string
+		output string
+		want   bool
+	}{
+		{name: "apt-get lock", cmd: "apt-get install -y curl",
+			output: "E: Could not get lock /var/lib/dpkg/lock-frontend", want: true},
+		{name: "dpkg frontend lock", cmd: "dpkg -i -- /run/overlay-pkgs/a.deb",
+			output: "dpkg: error: dpkg frontend lock was locked by another process with pid 812", want: true},
+		{name: "dpkg status database lock", cmd: "dpkg --purge -- foo",
+			output: "dpkg: error: dpkg status database is locked by another process", want: true},
+		{name: "dpkg real failure", cmd: "dpkg -i -- a.deb",
+			output: "dpkg: error processing archive a.deb", want: false},
+		{name: "other command with lock text", cmd: "rpm -i a.rpm",
+			output: "could not get lock", want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			if got := shouldRetryAptLock(tt.cmd, tt.output, failed); got != tt.want {
+				t.Errorf("shouldRetryAptLock(%q) = %v, want %v", tt.cmd, got, tt.want)
+			}
+		})
+	}
+}
