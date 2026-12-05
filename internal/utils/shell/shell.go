@@ -131,6 +131,9 @@ var aptLockErrorMarkers = []string{
 	"unable to lock directory",
 	"unable to acquire the dpkg frontend lock",
 	"is another process using it",
+	// dpkg's own wording, e.g. while unattended-upgrades runs on a live system.
+	"frontend lock was locked by another process",
+	"status database is locked by another process",
 }
 
 var commandMap = map[string][]string{
@@ -796,7 +799,7 @@ func shouldRetryAptLock(cmdStr, output string, err error) bool {
 	}
 
 	cmdName := fields[0]
-	if cmdName != "apt" && cmdName != "apt-get" {
+	if cmdName != "apt" && cmdName != "apt-get" && cmdName != "dpkg" {
 		return false
 	}
 

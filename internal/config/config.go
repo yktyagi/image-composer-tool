@@ -333,7 +333,12 @@ type ImageTemplate struct {
 	// driven by the CLI --inspect/--no-inspect flags (default on) rather than YAML,
 	// so it is excluded from serialization. Consumed by the overlay postprocess
 	// inspection stage.
-	InspectEnabled       bool `yaml:"-"`
+	InspectEnabled bool `yaml:"-"`
+	// ApplyToHost makes an overlay-mode template apply to the running system (the
+	// host root "/") instead of a baseline image. It is set only by the `apply`
+	// subcommand, never from YAML, so the same template drives both `build` and
+	// `apply`; baseline.source and disk sizing are ignored when it is set.
+	ApplyToHost          bool `yaml:"-"`
 	pureBuildStart       time.Time
 	pureBuildDuration    time.Duration
 	downloadPkgsStart    time.Time
