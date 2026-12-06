@@ -96,6 +96,27 @@ func TestRunOverlayAdditionalFiles_CopiesEachEntryUnderMount(t *testing.T) {
 	}
 }
 
+// On the running system the copy must not carry the source's owner into the live
+// filesystem: the file is owned by root, the user the copy runs as.
+func TestRunOverlayAdditionalFiles_ApplyToHostDoesNotPreserveOwnership(t *testing.T) {
+	orig := copyAdditionalFileFn
+	defer func() { copyAdditionalFileFn = orig }()
+	var flags []string
+	copyAdditionalFileFn = func(_, _, f string, _ bool) error {
+		flags = append(flags, f)
+		return nil
+	}
+	tmpl := overlayAddFilesTemplate(t,
+		config.AdditionalFileInfo{Local: writeTempSource(t, "sudoers-fragment"), Final: "/etc/sudoers.d/ops"})
+	tmpl.ApplyToHost = true
+	if err := RunOverlayAdditionalFiles(tmpl, "/", config.AdditionalFileStageDefault); err != nil {
+		t.Fatalf("RunOverlayAdditionalFiles: %v", err)
+	}
+	if len(flags) != 1 || flags[0] != "--preserve=mode,timestamps" {
+		t.Errorf("copy flags = %q, want only mode and timestamps preserved", flags)
+	}
+}
+
 // TestRunOverlayAdditionalFiles_FiltersByStage confirms each pass copies ONLY the
 // entries whose Stage matches the requested stage: the default pass copies unmarked
 // (and only unmarked) entries, and the pre-initramfs pass copies only

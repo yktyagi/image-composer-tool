@@ -1,6 +1,9 @@
 package manifest
 
 import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -14,7 +17,9 @@ import (
 	"github.com/open-edge-platform/image-composer-tool/internal/ospackage"
 	"github.com/open-edge-platform/image-composer-tool/internal/utils/file"
 	"github.com/open-edge-platform/image-composer-tool/internal/utils/logger"
+	"github.com/open-edge-platform/image-composer-tool/internal/utils/runctx"
 	"github.com/open-edge-platform/image-composer-tool/internal/utils/security"
+	"github.com/open-edge-platform/image-composer-tool/internal/utils/shell"
 )
 
 // Constants used for SDPX metadata generation
@@ -639,9 +644,39 @@ func CopySBOMToChroot(chrootPath string) error {
 		return nil
 	}
 
-	if err := file.CopyFile(srcSBOM, dstSBOM, "--preserve=mode", true); err != nil {
+	// Copy to a file beside the destination and rename it into place, so a copy that
+	// fails or is interrupted leaves the previous SBOM intact instead of truncated.
+	// The name is random, so a baseline cannot plant a link there for the copy to
+	// follow, and --remove-destination replaces whatever is at the name instead of
+	// writing through it.
+	var suffix [8]byte
+	if _, err := rand.Read(suffix[:]); err != nil {
+		return fmt.Errorf("naming a temporary SBOM file: %w", err)
+	}
+	tmpSBOM := filepath.Join(filepath.Dir(dstSBOM), "."+filepath.Base(dstSBOM)+"."+hex.EncodeToString(suffix[:])+".tmp")
+	// mv -T never treats the destination as a directory to move into: if the SBOM
+	// path names a directory the move fails instead of burying the file inside it.
+	// Whichever step fails, no temporary file may stay behind in the image.
+	removeTmp := func() {
+		// A cancellation can be what interrupted the copy, and the cancelled shell
+		// context would fail the removal too, so it runs under a fresh bounded one.
+		ctx, cancel := context.WithTimeout(context.Background(), runctx.PerEntryTimeout)
+		defer cancel()
+		defer shell.SetContext(ctx)()
+		if _, rmErr := shell.ExecCmd("rm -f "+shell.QuoteArg(tmpSBOM), true, shell.HostPath, nil); rmErr != nil {
+			log.Warnf("Failed to remove temporary SBOM %s: %v", tmpSBOM, rmErr)
+		}
+	}
+	if err := file.CopyFile(srcSBOM, tmpSBOM, "--preserve=mode --remove-destination", true); err != nil {
+		removeTmp()
 		log.Errorf("Failed to copy SBOM into image filesystem: %v", err)
 		return fmt.Errorf("failed to copy SBOM into image filesystem: %w", err)
+	}
+	if _, err := shell.ExecCmd(fmt.Sprintf("mv -fT %s %s", shell.QuoteArg(tmpSBOM), shell.QuoteArg(dstSBOM)),
+		true, shell.HostPath, nil); err != nil {
+		removeTmp()
+		log.Errorf("Failed to move SBOM into place in image filesystem: %v", err)
+		return fmt.Errorf("failed to move SBOM into image filesystem: %w", err)
 	}
 
 	log.Infof("Successfully copied SBOM into image filesystem at: %s", dstSBOM)

@@ -2,6 +2,7 @@ package manifest
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -691,17 +692,23 @@ func TestNormalizeSPDXHeader_PreservesExistingHeader(t *testing.T) {
 	}
 }
 
+// isolateSBOMTempDir points the configured temp directory, where the SBOM is
+// generated and read from, at a directory private to the test.
+func isolateSBOMTempDir(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	orig := config.Global().TempDir
+	config.Global().TempDir = dir
+	t.Cleanup(func() { config.Global().TempDir = orig })
+	return dir
+}
+
 func TestCopySBOMToChroot_Success(t *testing.T) {
 	// Create temporary chroot directory
 	chrootDir := t.TempDir()
 
-	// Use config.TempDir() to get the actual temp directory where SBOM is expected
-	tempDir := config.TempDir()
-
-	// Ensure temp directory exists
-	if err := os.MkdirAll(tempDir, 0755); err != nil {
-		t.Fatalf("Failed to create temp directory: %v", err)
-	}
+	// The temp directory where the SBOM is expected, private to this test
+	tempDir := isolateSBOMTempDir(t)
 
 	// Create source SBOM file in the expected location
 	srcSBOM := filepath.Join(tempDir, DefaultSPDXFile)
@@ -709,14 +716,13 @@ func TestCopySBOMToChroot_Success(t *testing.T) {
 	if err := os.WriteFile(srcSBOM, testData, 0644); err != nil {
 		t.Fatalf("Failed to create source SBOM: %v", err)
 	}
-	// Clean up the source SBOM after test
-	defer os.Remove(srcSBOM)
 
 	originalExecutor := shell.Default
 	defer func() { shell.Default = originalExecutor }()
 	mockExpectedOutput := []shell.MockCommand{
 		{Pattern: "mkdir", Output: "override-test\n", Error: nil},
 		{Pattern: "cp", Output: "override-test\n", Error: nil},
+		{Pattern: "mv", Output: "override-test\n", Error: nil},
 	}
 	shell.Default = shell.NewMockExecutor(mockExpectedOutput)
 
@@ -732,8 +738,7 @@ func TestCopySBOMToChroot_MissingSourceSBOM(t *testing.T) {
 	chrootDir := t.TempDir()
 
 	// Ensure source SBOM does NOT exist by checking and removing if present
-	srcSBOM := filepath.Join(config.TempDir(), DefaultSPDXFile)
-	os.Remove(srcSBOM) // Remove if it exists from previous tests
+	isolateSBOMTempDir(t) // no source SBOM exists there
 
 	// Should not fail, just log warning and return nil
 	err := CopySBOMToChroot(chrootDir)
@@ -1102,5 +1107,83 @@ func TestWriteMergedSPDXToFile_RelationshipsReferenceDedupedIDs(t *testing.T) {
 		if !pkgIDs[rel.RelatedSPDXElement] {
 			t.Errorf("relationship %d targets %q which is not a package ID in the final document", i, rel.RelatedSPDXElement)
 		}
+	}
+}
+
+// recordingExecutor records the commands a test runs and succeeds at all of them.
+type recordingExecutor struct {
+	shell.Executor
+	cmds   []string
+	failOn string // a command prefix that fails
+}
+
+func (r *recordingExecutor) ExecCmd(cmd string, _ bool, _ string, _ []string) (string, error) {
+	r.cmds = append(r.cmds, cmd)
+	if r.failOn != "" && strings.HasPrefix(cmd, r.failOn) {
+		return "", errors.New("command failed")
+	}
+	return "", nil
+}
+
+func TestCopySBOMToChroot_RemovesTheTemporaryFileWhenAStepFails(t *testing.T) {
+	tempDir := isolateSBOMTempDir(t)
+	if err := os.WriteFile(filepath.Join(tempDir, DefaultSPDXFile), []byte(`{}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	original := shell.Default
+	defer func() { shell.Default = original }()
+
+	for _, failOn := range []string{"cp ", "mv "} {
+		rec := &recordingExecutor{failOn: failOn}
+		shell.Default = rec
+		if err := CopySBOMToChroot(t.TempDir()); err == nil {
+			t.Fatalf("%q failing: CopySBOMToChroot succeeded", failOn)
+		}
+		last := rec.cmds[len(rec.cmds)-1]
+		if !strings.HasPrefix(last, "rm -f ") || !strings.HasSuffix(strings.Trim(last, "'"), ".tmp") {
+			t.Errorf("%q failing: last command %q, want the removal of the temporary file", failOn, last)
+		}
+	}
+}
+
+func TestCopySBOMToChroot_StagesThroughAnUnpredictableReplacingCopy(t *testing.T) {
+	tempDir := isolateSBOMTempDir(t)
+	if err := os.WriteFile(filepath.Join(tempDir, DefaultSPDXFile), []byte(`{}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	original := shell.Default
+	defer func() { shell.Default = original }()
+
+	var temps []string
+	for range 2 {
+		rec := &recordingExecutor{}
+		shell.Default = rec
+		if err := CopySBOMToChroot(t.TempDir()); err != nil {
+			t.Fatalf("CopySBOMToChroot: %v", err)
+		}
+		var cp, mv string
+		for _, c := range rec.cmds {
+			switch {
+			case strings.HasPrefix(c, "cp "):
+				cp = c
+			case strings.HasPrefix(c, "mv "):
+				mv = c
+			}
+		}
+		if !strings.Contains(cp, "--remove-destination") {
+			t.Errorf("cp %q does not replace an existing destination instead of writing through it", cp)
+		}
+		if !strings.HasPrefix(mv, "mv -fT ") {
+			t.Errorf("mv %q must use -T so a directory at the destination is an error, not a place to move into", mv)
+		}
+		fields := strings.Fields(cp)
+		tmp := strings.Trim(fields[len(fields)-1], "'")
+		if !strings.HasSuffix(tmp, ".tmp") || !strings.Contains(mv, "'"+tmp+"'") {
+			t.Errorf("cp wrote %q, which mv %q does not move into place", tmp, mv)
+		}
+		temps = append(temps, tmp)
+	}
+	if temps[0] == temps[1] {
+		t.Errorf("the temporary name %q is the same on every call, so a baseline could plant it", temps[0])
 	}
 }

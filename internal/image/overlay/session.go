@@ -17,6 +17,7 @@ import (
 	"github.com/open-edge-platform/image-composer-tool/internal/ospackage"
 	"github.com/open-edge-platform/image-composer-tool/internal/utils/display"
 	"github.com/open-edge-platform/image-composer-tool/internal/utils/security"
+	"github.com/open-edge-platform/image-composer-tool/internal/utils/shell"
 	"github.com/open-edge-platform/image-composer-tool/internal/utils/system"
 )
 
@@ -129,6 +130,7 @@ var (
 	builderAddFilesFn      = RunOverlayAdditionalFiles
 	builderResizeFn        = ResizeBaseline
 	builderSBOMFn          = generateOverlaySBOM
+	copySBOMToChrootFn     = manifest.CopySBOMToChroot
 	builderEmitFn          = emitOverlayArtifact
 	builderInspectFn       = inspectOverlayArtifact
 	builderConvertFn       = func(path string, template *config.ImageTemplate) error {
@@ -173,7 +175,12 @@ func (b *Builder) Preprocess() (err error) {
 	}()
 
 	var baseline []BaselinePackage
-	if err := b.timeStage("Acquire & Mount Baseline", func() error {
+	if b.template.ApplyToHost {
+		// `apply`: the running system is the baseline, so there is no image to copy,
+		// attach or mount, and nothing for cleanup to release.
+		log.Infof("Overlay apply: using the running system (%s) as the baseline", shell.HostPath)
+		b.layout = &Layout{RootMount: shell.HostPath}
+	} else if err := b.timeStage("Acquire & Mount Baseline", func() error {
 		ctx, aerr := builderAcquire(b.ingestor)
 		if aerr != nil {
 			return fmt.Errorf("overlay preprocess: failed to acquire baseline: %w", aerr)
@@ -271,13 +278,16 @@ func (b *Builder) Build() error {
 	// device" before the resize could ever make room. The root filesystem is
 	// mounted (resize2fs/xfs_growfs both grow online) and the loop device is
 	// already attached from Preprocess, so growing here is safe.
-	if err := b.timeStage("Resize", func() error {
-		if rerr := builderResizeFn(b.template, b.ctx, b.layout, b.plan); rerr != nil {
-			return fmt.Errorf("overlay build: resize failed: %w", rerr)
+	// The running system's disk is never resized by `apply`.
+	if !b.template.ApplyToHost {
+		if err := b.timeStage("Resize", func() error {
+			if rerr := builderResizeFn(b.template, b.ctx, b.layout, b.plan); rerr != nil {
+				return fmt.Errorf("overlay build: resize failed: %w", rerr)
+			}
+			return nil
+		}); err != nil {
+			return err
 		}
-		return nil
-	}); err != nil {
-		return err
 	}
 
 	var installed *InstallResult
@@ -506,6 +516,15 @@ func (b *Builder) Postprocess(buildErr error) (err error) {
 		return nil
 	}); err != nil {
 		return err
+	}
+
+	// `apply` changed the running system in place: there is no image to emit,
+	// inspect or convert. The complete SBOM at /usr/share/sbom on the host is updated
+	// when the system already had one to merge into; otherwise none is written.
+	if b.template.ApplyToHost {
+		PrintPackageStats(ComputePackageStats(b.baseline, b.plan, b.report))
+		log.Infof("Overlay apply complete: reboot to activate any kernel, initramfs or GRUB changes")
+		return nil
 	}
 
 	// Release the mounts and loop device before emitting the artifact: the final
@@ -745,6 +764,12 @@ func generateOverlaySBOM(template *config.ImageTemplate, info *BaselineInfo, roo
 	if err != nil {
 		return nil, err
 	}
+	// On the running system, a delta-only document would replace nothing and list
+	// only this run's packages as the machine's inventory. Write nothing instead.
+	if template.ApplyToHost && artifacts.completeIsDeltaOnly {
+		log.Warnf("Overlay SBOM: the system has no SBOM at %s to merge into; not writing one", manifest.ImageSBOMPath)
+		return artifacts, nil
+	}
 
 	// Embed the COMPLETE SBOM into the image at /usr/share/sbom so the in-image
 	// manifest reflects the full final inventory (baseline + overlay), replacing the
@@ -759,7 +784,7 @@ func generateOverlaySBOM(template *config.ImageTemplate, info *BaselineInfo, roo
 	if err := assertNoSymlinkInChrootPath(rootMount, embedDst); err != nil {
 		return nil, fmt.Errorf("refusing to embed overlay SBOM: unsafe destination in baseline: %w", err)
 	}
-	if err := manifest.CopySBOMToChroot(rootMount); err != nil {
+	if err := copySBOMToChrootFn(rootMount); err != nil {
 		return nil, fmt.Errorf("embedding overlay SBOM into baseline: %w", err)
 	}
 	log.Infof("Overlay SBOM: embedded complete inventory into the image at %s/%s", manifest.ImageSBOMPath, manifest.DefaultSPDXFile)
@@ -812,6 +837,16 @@ func safeChrootDest(rootMount, relPath string) (string, error) {
 	// the result, collapsing any ".." segments.
 	cleanRoot := filepath.Clean(rootMount)
 	dst := filepath.Join(cleanRoot, relPath)
+	if isHostRoot(cleanRoot) {
+		// Applying to the running system: every absolute path is under "/", and
+		// Join clamps a leading ".." at "/" (Join("/", "../etc") is "/etc"), so the
+		// prefix check below cannot see an escape. Reject a path that climbs above
+		// the root instead, as the check does for any other root.
+		if rel := filepath.Clean(strings.TrimLeft(relPath, "/")); rel == ".." || strings.HasPrefix(rel, "../") {
+			return "", fmt.Errorf("path escapes the image root")
+		}
+		return dst, nil
+	}
 	// The destination must be rootMount itself or a path strictly under it. Compare on
 	// a trailing-separator boundary so a sibling like "<root>-evil" cannot masquerade
 	// as being under "<root>".
@@ -1026,7 +1061,9 @@ func resolveOverlayBaseSBOM(template *config.ImageTemplate, rootMount string) ov
 // is absent). It defaults to unset so an overlay template that omits the field
 // keeps the previous inherited-SBOM behavior.
 func baselineExternalSBOMPath(template *config.ImageTemplate) string {
-	if template == nil || template.Baseline == nil || template.Baseline.Source == nil {
+	// `apply` ignores baseline.source: an external SBOM describes the original
+	// image, not the running system, so the host's own embedded SBOM is used.
+	if template == nil || template.ApplyToHost || template.Baseline == nil || template.Baseline.Source == nil {
 		return ""
 	}
 	return strings.TrimSpace(template.Baseline.Source.SBOMPath)

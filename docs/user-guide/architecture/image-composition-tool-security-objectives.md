@@ -96,7 +96,15 @@ image or corrupt generated configuration:
   group) and no password is never left with an empty one. With
   SSH keys, the password is locked and the user gets passwordless sudo, limited
   to that user and written to `/etc/sudoers.d/90-ict-key-only-admins` (mode
-  0440); without keys, the build stops before the account is created.
+  0440); without keys, the build stops before the account is created. A later
+  run that provisions other users keeps the grants an earlier run wrote for users
+  it does not mention, so a re-run does not take sudo away; a user it does
+  provision follows the current configuration. The earlier grants are read only
+  from a drop-in that sudo itself would honour (a regular file owned by the user
+  running the tool, not writable by others, of bounded size) and only when every
+  line in it is a grant the tool wrote or a comment; a drop-in sudo would ignore
+  is replaced, and one with any other rule stops provisioning, so the rewrite
+  never drops a denial or activates a grant sudo was not applying.
 * The APT upgrade policy limits which repositories can replace installed
   packages. The distribution's security updates stay enabled unless the image
   is immutable.

@@ -6,6 +6,8 @@
 package imageprovision
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -52,6 +54,69 @@ func writeFile(root *os.Root, name string, data []byte, perm os.FileMode) error 
 		return fmt.Errorf("setting mode on /%s: %w", name, err)
 	}
 	return nil
+}
+
+// writeFileAtomic writes data to a temporary file in the same directory, syncs
+// it and renames it over name, so a reader sees either the old or the new
+// content and a failed write leaves the old file untouched. The temporary name
+// contains a dot, which sudo's includedir skips.
+func writeFileAtomic(root *os.Root, name string, data []byte, perm os.FileMode) (err error) {
+	if dir := parentDir(name); dir != "" {
+		if err := root.MkdirAll(dir, 0755); err != nil {
+			return fmt.Errorf("creating directory /%s: %w", dir, err)
+		}
+	}
+	// The temporary name is unique to this call and created exclusively, so it can
+	// never be a link to the file being replaced and overlapping writers on the
+	// same root never touch each other's temporary file.
+	f, tmp, err := createTempFile(root, name, perm)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err != nil {
+			_ = root.Remove(tmp)
+		}
+	}()
+	if _, err = f.Write(data); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("writing /%s: %w", tmp, err)
+	}
+	if err = f.Sync(); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("syncing /%s: %w", tmp, err)
+	}
+	if err = f.Close(); err != nil {
+		return fmt.Errorf("closing /%s: %w", tmp, err)
+	}
+	if err = root.Chmod(tmp, perm); err != nil {
+		return fmt.Errorf("setting mode on /%s: %w", tmp, err)
+	}
+	if err = root.Rename(tmp, name); err != nil {
+		return fmt.Errorf("replacing /%s: %w", name, err)
+	}
+	return nil
+}
+
+// createTempFile exclusively creates a file next to name whose name is unique to
+// the call, and returns it with its name relative to root.
+func createTempFile(root *os.Root, name string, perm os.FileMode) (*os.File, string, error) {
+	for range 10 {
+		var suffix [6]byte
+		if _, err := rand.Read(suffix[:]); err != nil {
+			return nil, "", fmt.Errorf("naming a temporary file for /%s: %w", name, err)
+		}
+		tmp := name + "." + hex.EncodeToString(suffix[:]) + ".tmp"
+		f, err := root.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
+		if errors.Is(err, fs.ErrExist) {
+			continue
+		}
+		if err != nil {
+			return nil, "", fmt.Errorf("creating /%s: %w", tmp, err)
+		}
+		return f, tmp, nil
+	}
+	return nil, "", fmt.Errorf("creating a temporary file for /%s: every candidate name exists", name)
 }
 
 // readFileIfExists returns the file content, or "" when it does not exist.

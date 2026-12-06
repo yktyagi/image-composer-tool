@@ -1,6 +1,8 @@
 package overlay
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -8,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/open-edge-platform/image-composer-tool/internal/utils/mount"
+	"github.com/open-edge-platform/image-composer-tool/internal/utils/runctx"
 	"github.com/open-edge-platform/image-composer-tool/internal/utils/shell"
 )
 
@@ -105,11 +108,32 @@ type installerBackend interface {
 // InstallOverlayPackages is unit-testable for both families. Tests override them.
 var (
 	selectInstallerBackend = selectInstaller
-	mountSysfs             = mount.MountSysfs
-	umountSysfs            = mount.UmountSysfs
+	mountSysfs             = skipOnHostRoot(mount.MountSysfs)
+	umountSysfs            = skipOnHostRoot(mount.UmountSysfs)
 	bindMountArtifacts     = mount.MountPath
-	umountArtifacts        = mount.UmountAndDeletePath
+	// Unmount only: the mount point lives in the chroot's /run tmpfs and goes away
+	// when that is unmounted, and deleting it afterwards (a retry once /run is no
+	// longer mounted) would remove a directory of the baseline's own /run.
+	umountArtifacts = mount.UmountPath
 )
+
+// isHostRoot reports whether rootMount is the running system's root, as it is
+// when `apply` targets the live host instead of a mounted baseline image.
+func isHostRoot(rootMount string) bool {
+	return filepath.Clean(rootMount) == shell.HostPath
+}
+
+// skipOnHostRoot wraps a pseudo-filesystem mount/unmount so it is a no-op on the
+// host root: /proc, /sys and /dev are already live there, and unmounting them from
+// "/" would tear down the running system's own pseudo-filesystems.
+func skipOnHostRoot(fn func(string) error) func(string) error {
+	return func(rootMount string) error {
+		if isHostRoot(rootMount) {
+			return nil
+		}
+		return fn(rootMount)
+	}
+}
 
 // InstallOverlayPackages installs the approved overlay packages into the mounted
 // baseline chroot using the prepared artifacts from the resolution plan's cache.
@@ -180,7 +204,7 @@ func InstallOverlayPackages(info *BaselineInfo, rootMount string, plan *Resoluti
 
 	// Establish the chroot bind-mount lifecycle (sysfs + artifact cache) and tear
 	// it down in reverse on every return path, including a panic inside install.
-	teardown, err := mountChrootForInstall(rootMount, plan.DownloadDir)
+	artifactDir, teardown, err := prepareArtifactAccess(rootMount, plan.DownloadDir)
 	if err != nil {
 		return nil, err
 	}
@@ -256,7 +280,7 @@ func InstallOverlayPackages(info *BaselineInfo, rootMount string, plan *Resoluti
 		upgradeMode := report.Upgrades > 0 || report.Downgrades > 0 || len(report.ApprovedRemovals) > len(report.ToRemove)
 		if err = backend.install(installRequest{
 			chrootPath:        rootMount,
-			artifactChrootDir: chrootArtifactDir,
+			artifactChrootDir: artifactDir,
 			items:             items,
 			upgrade:           upgradeMode,
 			downgrade:         report.Downgrades > 0,
@@ -498,6 +522,26 @@ func artifactFileFor(rp ResolvedPackage) (string, error) {
 	return base, nil
 }
 
+// prepareArtifactAccess makes the prepared artifacts readable from rootMount and
+// returns their directory as seen from there, plus a teardown. For a baseline
+// image they are bind-mounted at chrootArtifactDir. On the running system (apply)
+// they are read in place: nothing is mounted, and no host directory is created or
+// removed, so a pre-existing /run/overlay-pkgs is never touched.
+func prepareArtifactAccess(rootMount, artifactDir string) (string, func(*error), error) {
+	if !isHostRoot(rootMount) {
+		teardown, err := mountChrootForInstall(rootMount, artifactDir)
+		return chrootArtifactDir, teardown, err
+	}
+	if strings.TrimSpace(artifactDir) == "" {
+		return "", nil, fmt.Errorf("overlay install: artifact download directory cannot be empty")
+	}
+	dir, err := filepath.Abs(artifactDir)
+	if err != nil {
+		return "", nil, fmt.Errorf("overlay install: resolving artifact directory %s: %w", artifactDir, err)
+	}
+	return dir, func(*error) {}, nil
+}
+
 // mountChrootForInstall sets up the chroot bind mounts needed for a package
 // install — the kernel pseudo-filesystems (so maintainer/scriptlet hooks run) and
 // the prepared artifact cache — and returns a teardown that reverses them.
@@ -510,11 +554,37 @@ func mountChrootForInstall(rootMount, artifactDir string) (func(*error), error) 
 		return nil, fmt.Errorf("overlay install: artifact download directory cannot be empty")
 	}
 
-	if err := mountSysfs(rootMount); err != nil {
-		// Best-effort rollback of any partial sysfs mounts before failing.
-		if cerr := umountSysfs(rootMount); cerr != nil {
-			log.Warnf("Overlay install: rollback after failed sysfs mount also failed: %v", cerr)
+	artifactMountPoint := filepath.Join(rootMount, strings.TrimPrefix(chrootArtifactDir, "/"))
+
+	// Register the unmounts with the run's cleanup coordinator BEFORE mounting
+	// anything, as a backstop: if the teardown below never runs, if its unmounts
+	// still fail, or if a failed setup cannot roll back what it already mounted (for
+	// example the process is interrupted), the coordinator retries them under a fresh
+	// cleanup budget. The unmounts skip what is not mounted, so retrying after a
+	// partial setup is safe. The entry is dropped only once everything is unmounted.
+	unregister := func() {}
+	if c := runctx.Get(); c != nil {
+		unregister = c.Register("overlay-install:"+artifactMountPoint, func(ctx context.Context) error {
+			defer shell.SetContext(ctx)()
+			defer runctx.SetContext(ctx)()
+			return errors.Join(umountArtifacts(artifactMountPoint), umountSysfs(rootMount))
+		})
+	}
+	// rollback undoes a partial setup under a detached context and releases the
+	// backstop only when that worked.
+	rollback := func(what string) {
+		cerr := rollbackUnmount(func() error {
+			return errors.Join(umountArtifacts(artifactMountPoint), umountSysfs(rootMount))
+		})
+		if cerr != nil {
+			log.Warnf("Overlay install: rollback after failed %s also failed: %v", what, cerr)
+			return
 		}
+		unregister()
+	}
+
+	if err := mountSysfs(rootMount); err != nil {
+		rollback("sysfs mount")
 		return nil, fmt.Errorf("overlay install: failed to mount pseudo-filesystems into %s: %w", rootMount, err)
 	}
 
@@ -522,26 +592,55 @@ func mountChrootForInstall(rootMount, artifactDir string) (func(*error), error) 
 	// read from (dpkg/rpm install the files in place), so a plain bind is used; a
 	// read-only bind would require a follow-up remount and is not relied upon for
 	// correctness here.
-	artifactMountPoint := filepath.Join(rootMount, strings.TrimPrefix(chrootArtifactDir, "/"))
 	if err := bindMountArtifacts(artifactDir, artifactMountPoint, "--bind"); err != nil {
-		if cerr := umountSysfs(rootMount); cerr != nil {
-			log.Warnf("Overlay install: rollback after failed artifact bind mount also failed: %v", cerr)
-		}
+		rollback("artifact bind mount")
 		return nil, fmt.Errorf("overlay install: failed to bind-mount artifact cache %s into chroot: %w", artifactDir, err)
 	}
 
 	teardown := func(outErr *error) {
+		// A signal can cancel the ambient context at any point, even between the
+		// unmounts, and every later unmount would then fail at once, leaving these
+		// mounts under rootMount while PostProcess unmounts rootMount itself. So the
+		// teardown always runs under a fresh, bounded context and the stack unwinds
+		// in order; the registration above stays as a backstop.
+		defer detachedCleanupContext()()
 		// Unmount in reverse order: artifact bind mount first, then sysfs.
+		clean := true
 		if err := umountArtifacts(artifactMountPoint); err != nil {
+			clean = false
 			log.Errorf("Overlay install: failed to unmount artifact cache %s: %v", artifactMountPoint, err)
 			recordCleanupError(outErr, fmt.Errorf("failed to unmount artifact cache %s: %w", artifactMountPoint, err))
 		}
 		if err := umountSysfs(rootMount); err != nil {
+			clean = false
 			log.Errorf("Overlay install: failed to unmount pseudo-filesystems from %s: %v", rootMount, err)
 			recordCleanupError(outErr, fmt.Errorf("failed to unmount pseudo-filesystems from %s: %w", rootMount, err))
 		}
+		if clean {
+			unregister() // nothing left for the signal backstop to do
+		}
 	}
 	return teardown, nil
+}
+
+// detachedCleanupContext makes shell and run-scope calls use a fresh context
+// bounded by runctx.PerEntryTimeout, so cleanup is not cut short by a cancelled
+// build context. The returned function restores the previous context.
+func detachedCleanupContext() func() {
+	ctx, cancel := context.WithTimeout(context.Background(), runctx.PerEntryTimeout)
+	restoreShell := shell.SetContext(ctx)
+	restoreRun := runctx.SetContext(ctx)
+	return func() {
+		restoreRun()
+		restoreShell()
+		cancel()
+	}
+}
+
+// rollbackUnmount runs an unmount under a detached cleanup context.
+func rollbackUnmount(unmount func() error) error {
+	defer detachedCleanupContext()()
+	return unmount()
 }
 
 // recordCleanupError folds a deferred cleanup error into the function's named
