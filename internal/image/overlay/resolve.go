@@ -289,7 +289,7 @@ type resolvePassContext struct {
 }
 
 // resolveSinglePass runs one resolution pass for effectiveRequested: it seeds the
-// resolver, downloads the closure into a freshly cleared cache, and builds the
+// resolver, downloads the closure into the overlay cache, and builds the
 // deterministic plan. It returns the plan plus the raw closure the caller's
 // Breaks-driven upgrade scan inspects.
 func resolveSinglePass(ctx resolvePassContext, effectiveRequested []string) (*ResolutionPlan, []ospackage.PackageInfo, error) {
@@ -310,15 +310,16 @@ func resolveSinglePass(ctx resolvePassContext, effectiveRequested []string) (*Re
 	} else {
 		log.Infof("Overlay resolution: resolving %d package(s) %v against %d %s repositor(ies) [%s]",
 			len(seed), seed, len(ctx.repos), ctx.info.PackageManager, summarizeRepositories(ctx.repos))
-		// Start from a clean download directory so a superset left by an earlier
-		// build with a larger package list cannot be mistaken for this request's
-		// closure. The underlying package cache treats "requested packages present"
-		// as "cache fresh" and never detects extra artifacts, so on overlay reuse it
-		// would return every cached .deb — dragging in packages (e.g. systemd-boot)
-		// the current template never asked for. Purging guarantees the closure comes
-		// from a real resolve of exactly this seed.
-		if err := clearOverlayCacheDir(ctx.destDir); err != nil {
-			return nil, nil, fmt.Errorf("overlay resolution: failed to clear stale artifact cache %s: %w", ctx.destDir, err)
+		// The rpm package cache matches cached files by package name, so a superset
+		// left by an earlier run with a larger package list could be returned as
+		// this request's closure. Start rpm resolves from a clean download
+		// directory. The deb cache matches the exact resolved file names and
+		// returns only those, so its downloads are kept and re-runs reuse them.
+		if ctx.info.PackageManager != PackageManagerAPT {
+			if err := clearOverlayCacheDir(ctx.destDir); err != nil {
+				return nil, nil, fmt.Errorf("overlay resolution: failed to clear stale artifact cache %s: %w",
+					ctx.destDir, err)
+			}
 		}
 		var err error
 		closure, artifacts, err = ctx.backend.resolveAndDownload(resolveRequest{
@@ -1253,7 +1254,7 @@ func (b *debResolverBackend) resolveAndDownload(req resolveRequest) ([]ospackage
 	debutils.Architecture = repoCfgs[0].Arch
 	debutils.UserRepo = req.userRepos
 
-	artifacts, closure, err := debutils.DownloadPackagesComplete(req.seed, req.destDir, req.dotFile, nil, false)
+	artifacts, closure, err := debutils.DownloadPackagesReusingCache(req.seed, req.destDir, req.dotFile)
 	if err != nil {
 		return nil, nil, err
 	}
