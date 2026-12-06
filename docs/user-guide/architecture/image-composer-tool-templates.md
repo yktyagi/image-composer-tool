@@ -1666,7 +1666,8 @@ full behavior across a chain:
 |---------|------------------------|
 | `image.name`, `image.version` | Non-empty child value overrides; last non-empty level in the chain wins |
 | `target` | Replaced wholesale by the child's value (all four sub-fields together) |
-| `baseline` / `overlayPolicy` | Non-nil child pointer replaces the parent value |
+| `baseline` | Non-nil child pointer replaces the parent value |
+| `overlayPolicy` | Per field: a non-empty child `packageOperation`, `conflictPolicy`, `kernelCmdline` or `grubDefault` overrides the parent's, and unset fields are inherited — so a per-platform child can set only its kernel settings. `replaceKernel` is not inherited: a child that declares `overlayPolicy` swaps the kernel only if it sets `replaceKernel` itself, as before. The opt-in booleans (`allowDowngrade`, `allowPackageRemoval`, `allowKernelUpgrade`) are inherited unless the child sets the key itself, so a child can still switch one off with an explicit `false`. A child may declare `overlayPolicy` without redeclaring `baseline`; the merged template must still be in overlay mode |
 | `disk` | Wholesale replacement when the child provides a non-empty disk config |
 | `systemConfig.name` / `.description` / `.hostname` / `.initramfs.template` | Non-empty child overrides |
 | `systemConfig.packages` | **Additive union, deduplicated**; each level's packages are appended in chain order and de-duplicated, so a child cannot remove a parent's package. Where a child lists a package the parent also lists, one entry survives: a child pinning a version (`pkg_1.2`) replaces the parent's entry, pinned or not, in place, and a child's bare `pkg` leaves the parent's entry to decide. Glob entries (`libva*`) are deduplicated by exact string only |
