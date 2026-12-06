@@ -202,6 +202,16 @@ func InstallOverlayPackages(info *BaselineInfo, rootMount string, plan *Resoluti
 		log.Infof("Overlay install: no packages to install; performing %d approved baseline removal(s) only in %s", len(report.ToRemove), rootMount)
 	}
 
+	// dpkg --configure -a below also finishes packages an earlier operation left
+	// unpacked or half-configured, running their maintainer scripts outside the
+	// approved plan. On the running system, refuse to start while any are pending
+	// so the administrator finishes them first.
+	if checker, ok := backend.(pendingConfigurationChecker); ok && isHostRoot(rootMount) {
+		if err := checker.rejectPendingConfiguration(rootMount); err != nil {
+			return nil, err
+		}
+	}
+
 	// Establish the chroot bind-mount lifecycle (sysfs + artifact cache) and tear
 	// it down in reverse on every return path, including a panic inside install.
 	artifactDir, teardown, err := prepareArtifactAccess(rootMount, plan.DownloadDir)
@@ -689,6 +699,31 @@ type debInstallerBackend struct{}
 
 func (b *debInstallerBackend) family() PackageManager { return PackageManagerAPT }
 
+// pendingConfigurationChecker is implemented by backends that can tell whether
+// the system has packages its package manager has not finished installing.
+type pendingConfigurationChecker interface {
+	rejectPendingConfiguration(rootMount string) error
+}
+
+// rejectPendingConfiguration fails when dpkg reports packages that are unpacked
+// but not configured, or half-installed. Installing now would configure them
+// along with the approved packages.
+func (b *debInstallerBackend) rejectPendingConfiguration(rootMount string) error {
+	out, err := shell.ExecCmdSilent("dpkg --audit", true, rootMount, nil)
+	if err != nil {
+		// A failed run also prints diagnostics, which say nothing about pending
+		// packages, so they must not be taken for dpkg's list of them.
+		return fmt.Errorf("overlay install: checking for unfinished package configuration: %w%s",
+			err, formatCommandOutput(out))
+	}
+	if strings.TrimSpace(out) != "" {
+		return fmt.Errorf("overlay install: the system has packages dpkg has not finished installing; "+
+			"finish them (for example with 'sudo dpkg --configure -a') and run apply again%s",
+			formatCommandOutput(out))
+	}
+	return nil
+}
+
 func (b *debInstallerBackend) install(req installRequest) error {
 	paths := make([]string, 0, len(req.items))
 	for _, it := range req.items {
@@ -726,7 +761,13 @@ func (b *debInstallerBackend) install(req installRequest) error {
 	// "--" terminates option parsing so a URL-derived artifact basename beginning
 	// with '-' is treated as a file path, not a dpkg option (shell-quoting stops
 	// word-splitting, not option parsing).
-	configureCmd := "dpkg --configure -a --auto-deconfigure"
+	//
+	// --force-confdef --force-confold keep a conffile the administrator edited and
+	// install the new one only when it was not edited, so dpkg never stops at its
+	// conffile prompt: stdin is not connected, and DEBIAN_FRONTEND does not affect
+	// that prompt. The chroot installer passes the same options to apt.
+	const confOptions = "--force-confdef --force-confold"
+	configureCmd := "dpkg --configure -a --auto-deconfigure " + confOptions
 	const maxInstallPasses = 6
 	chunks := chunkArgs(paths, maxDpkgArgBytes)
 	pending := chunks
@@ -737,7 +778,8 @@ func (b *debInstallerBackend) install(req installRequest) error {
 		nextPending := make([][]string, 0, len(pending))
 		var fingerprint strings.Builder
 		for index, chunk := range pending {
-			out, err := shell.ExecCmdWithStream("dpkg -i --auto-deconfigure -- "+strings.Join(chunk, " "), true, req.chrootPath, envVars)
+			out, err := shell.ExecCmdWithStream("dpkg -i --auto-deconfigure "+confOptions+" -- "+strings.Join(chunk, " "),
+				true, req.chrootPath, envVars)
 			fmt.Fprintf(&fingerprint, "batch=%d\nout=%q\nerr=%v\n", index, out, err)
 			if err != nil {
 				nextPending = append(nextPending, chunk)

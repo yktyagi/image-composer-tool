@@ -149,3 +149,16 @@ review preflight downgrade actions and the resulting SBOM before deploying older
 vendor packages. This policy does not authorize package removal or bypass
 dependency integrity checks, bootloader protection, or the explicit
 kernel-replacement policy. RPM overlay builds are not supported end-to-end.
+
+## 9. Applying a Template to the Running System
+
+`image-composer-tool apply` changes the root filesystem of the machine it runs on:
+it installs packages from the template's repositories, runs its
+`configurations` commands as root, and rewrites the kernel command line, GRUB
+and initramfs. Only apply templates from a trusted source, and only on the
+machine you mean to change: apply requires root but does not check which machine
+it is running on. `--dry-run` does not modify the system, apart from downloading
+packages into the ICT cache.
+
+The overlay policy (upgrade, downgrade, removal, kernel and bootloader rules) and
+preflight checks apply exactly as they do for an overlay build.

@@ -14,6 +14,7 @@
       - [Overlay builds](#overlay-builds)
       - [ISO build artifacts](#iso-build-artifacts)
       - [Build cancellation](#build-cancellation)
+    - [Apply Command](#apply-command)
     - [Validate Command](#validate-command)
     - [Resolve Command](#resolve-command)
     - [Inspect Command](#inspect-command)
@@ -241,6 +242,92 @@ See also:
 
 - [Build Stages in Detail](./image-composer-tool-build-process.md#build-stages-in-detail) for information about each build stage
 - [Build Performance Optimization](./image-composer-tool-build-process.md#build-performance-optimization) for tips to improve build speed
+
+### Apply Command
+
+Apply an overlay-mode template (`baseline.mode: overlay`) to the machine the
+command runs on, instead of to a baseline image. Use it to bring an installed
+board up to date in place, without building and flashing a new image.
+
+```bash
+sudo image-composer-tool apply [flags] TEMPLATE_FILE
+```
+
+**Arguments:**
+
+- `TEMPLATE_FILE` - Path to an overlay-mode YAML image template (required).
+  `extends` chains are merged as for `build`.
+
+**Flags:**
+
+| Flag | Description |
+| ---- | ----------- |
+| `--dry-run` | Inspect the running system, resolve packages and run the overlay preflight checks, then stop. Prints the planned package changes. The system is not modified; packages are downloaded into the ICT cache only. |
+
+**Description:**
+
+The running root filesystem is used as the baseline. `apply` runs the same
+overlay stages as an overlay `build` (inspect, resolve, preflight, package
+install, users, configurations, `systemConfig.proxy`, kernel command line and
+GRUB default, `additionalFiles`, initramfs and GRUB regeneration, SBOM), with
+these differences:
+
+- `baseline.source` and `disk` sizing are ignored: no image is mounted, resized
+  or written, and no output artifact is produced. `baseline.source` must still
+  be valid, so the same template also works with `build`.
+- `overlayPolicy.replaceKernel` is rejected, even with `--dry-run`, and nothing
+  is changed. A kernel swap first deletes the old kernel and then installs the
+  new one. If the install fails in between, a board with one kernel has no
+  kernel left to boot from. An image build cannot cause this, because a failed
+  build only throws the image away. To change the kernel of a running board, use
+  `overlayPolicy.allowKernelUpgrade`, which upgrades the kernel package you
+  already have and never deletes a kernel, or build an image with `build`.
+- Packages are read from the ICT package cache in place; nothing is mounted.
+- Pseudo-filesystems are not mounted and DNS is not seeded, because the running
+  system already has them.
+- A user in `systemConfig.users` that already exists on the system is left
+  unchanged, with a warning: its password, groups and SSH keys are not updated.
+- Packages are installed into the live system, so their maintainer scripts
+  start or restart services straight away, as with `apt install`. This happens
+  before the template's users, configurations and `additionalFiles` are
+  applied. Most packages ignore a service that fails to start for that reason,
+  and it starts after the reboot. A package whose install script fails stops
+  `apply` before the later stages run.
+- If another package manager (for example `unattended-upgrades`) holds the
+  dpkg lock, `apply` retries for up to a minute before failing.
+- On a DEB system, `apply` stops before removing or installing anything if
+  `dpkg --audit` lists packages that are unpacked but not configured, or
+  half-installed, because installing would configure them too, outside the
+  approved plan. Finish them first (for example with `sudo dpkg --configure -a`)
+  and run `apply` again.
+- If the system has an SBOM at `/usr/share/sbom` (for example, it was built by
+  ICT), the installed packages are merged into it. Otherwise no SBOM is written,
+  rather than one listing only this run's packages.
+- At the end it prints the package statistics. Reboot to activate any kernel,
+  initramfs or GRUB change.
+
+The command must run as root, and it changes whatever machine it runs on, so
+run it only on the board you mean to update. `--dry-run` does not modify the
+system. `apply` runs on the board itself, so `image-composer-tool` must already
+be installed there.
+
+The overlay policy works as it does for `build`. For example, a kernel upgrade
+must be allowed with `overlayPolicy.allowKernelUpgrade`. See
+[Overlay Mode](#overlay-mode).
+
+`SIGINT` and `SIGTERM` are handled as described in
+[Build cancellation](#build-cancellation). An interrupted apply can leave the
+system partly updated.
+
+**Example:**
+
+```bash
+# Preview what would change on this board
+sudo image-composer-tool apply --dry-run bkc/mtl-default.yml
+
+# Apply the template, then reboot
+sudo image-composer-tool apply bkc/mtl-default.yml && sudo reboot
+```
 
 ### Validate Command
 
