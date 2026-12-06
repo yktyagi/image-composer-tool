@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 
+	"github.com/open-edge-platform/image-composer-tool/internal/cache"
 	"github.com/open-edge-platform/image-composer-tool/internal/config"
 	"github.com/open-edge-platform/image-composer-tool/internal/provider"
 	"github.com/open-edge-platform/image-composer-tool/internal/utils/runctx"
@@ -14,7 +15,8 @@ import (
 )
 
 var (
-	applyDryRun bool // --dry-run: inspect, resolve and preflight only; change nothing
+	applyDryRun     bool // --dry-run: inspect, resolve and preflight only; change nothing
+	applyCleanCache bool // --clean-cache: delete downloaded packages before resolving
 
 	// applyGeteuid is the seam for the root check so tests can run unprivileged.
 	applyGeteuid = os.Geteuid
@@ -47,6 +49,8 @@ plan and preflight result.`,
 	}
 	applyCmd.Flags().BoolVar(&applyDryRun, "dry-run", false,
 		"Inspect the system, resolve packages and run preflight checks, then stop without modifying the system")
+	applyCmd.Flags().BoolVar(&applyCleanCache, "clean-cache", false,
+		"Delete the downloaded packages in ICT's package cache first, so every package is downloaded again")
 	return applyCmd
 }
 
@@ -60,14 +64,13 @@ func executeApply(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return fmt.Errorf("loading and merging template: %w", err)
 	}
-	if !template.IsOverlayMode() {
-		return fmt.Errorf("apply requires an overlay-mode template: set baseline.mode to %q", config.BaselineModeOverlay)
+	if err := checkApplyTemplate(template); err != nil {
+		return err
 	}
-	// A live kernel swap purges the running kernel before its replacement is
-	// installed and verified; a failure in between can leave nothing to boot.
-	if p := template.OverlayPolicy; p != nil && p.ReplaceKernel != nil {
-		return fmt.Errorf("apply does not support overlayPolicy.replaceKernel: it would remove the running " +
-			"kernel before the replacement is verified; use allowKernelUpgrade, or build an image instead")
+	if applyCleanCache {
+		if _, err := cache.Clean(cache.CleanOptions{CleanPackages: true}); err != nil {
+			return fmt.Errorf("cleaning the package cache: %w", err)
+		}
 	}
 	template.ApplyToHost = true
 	// Like build, hand the temp dir (GPG keys, repo metadata) back to the sudo user,
@@ -103,6 +106,20 @@ func executeApply(cmd *cobra.Command, args []string) error {
 	}
 	if _, err := fmt.Fprintln(cmd.OutOrStdout(), msg); err != nil {
 		return fmt.Errorf("writing result: %w", err)
+	}
+	return nil
+}
+
+// checkApplyTemplate rejects templates apply cannot install on a running system.
+func checkApplyTemplate(template *config.ImageTemplate) error {
+	if !template.IsOverlayMode() {
+		return fmt.Errorf("apply requires an overlay-mode template: set baseline.mode to %q", config.BaselineModeOverlay)
+	}
+	// A live kernel swap purges the running kernel before its replacement is
+	// installed and verified; a failure in between can leave nothing to boot.
+	if p := template.OverlayPolicy; p != nil && p.ReplaceKernel != nil {
+		return fmt.Errorf("apply does not support overlayPolicy.replaceKernel: it would remove the running " +
+			"kernel before the replacement is verified; use allowKernelUpgrade, or build an image instead")
 	}
 	return nil
 }

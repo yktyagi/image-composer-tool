@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -225,6 +226,7 @@ var commandMap = map[string][]string{
 	"sleep":              {"/usr/bin/sleep"},
 	"snap":               {"/usr/bin/snap"},
 	"sudo":               {"/usr/bin/sudo"},
+	"ssh":                {"/usr/bin/ssh", "/bin/ssh"}, // deploy: copy to and run apply on a remote target
 	"swapon":             {"/usr/sbin/swapon", "/usr/bin/swapon"},
 	"swapoff":            {"/usr/sbin/swapoff", "/usr/bin/swapoff"},
 	"sync":               {"/usr/bin/sync"},
@@ -1035,6 +1037,65 @@ func (d *DefaultExecutor) ExecCmdSilentWithInput(inputStr string, cmdStr string,
 		return string(output), fmt.Errorf("failed to exec command: %w", err)
 	}
 	return string(output), nil
+}
+
+// ExecCmdInteractive runs an allowlisted host command attached to this
+// process's terminal. Unlike the other runners it inherits stdin, stdout and
+// stderr and does not start its own process group, so a program
+// such as ssh can prompt for a password and its output streams live. Pipelines
+// fail if any stage fails. It never prepends sudo; it is meant for user-facing
+// commands such as deploy, not for build steps.
+func ExecCmdInteractive(cmdStr string) error {
+	fullCmdStr, err := GetFullCmdStr(cmdStr, false, HostPath, nil)
+	if err != nil {
+		return fmt.Errorf("failed to get full command string: %w", err)
+	}
+	cmd := exec.CommandContext(ctxOrBackground(), "bash", "-o", "pipefail", "-c", fullCmdStr)
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	// A cancelled context (for example SIGTERM, which the CLI turns into a
+	// cancellation) asks the command to stop, so ssh can close its session, and
+	// kills it if it has not exited after the grace period. The signal goes to
+	// every process the shell started, so each stage of a pipeline such as
+	// tar | ssh stops, not only the shell.
+	cmd.Cancel = func() error { return terminateProcessTree(cmd.Process) }
+	cmd.WaitDelay = 5 * time.Second
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("command failed: %w", err)
+	}
+	return nil
+}
+
+// terminateProcessTree sends SIGTERM to p and the processes below it. The
+// descendants are read from /proc before anything is signalled, because they
+// are re-parented once their parent exits. Where /proc does not list children,
+// only p is signalled.
+func terminateProcessTree(p *os.Process) error {
+	var tree []int
+	var walk func(pid int)
+	walk = func(pid int) {
+		tree = append(tree, pid)
+		data, err := os.ReadFile(fmt.Sprintf("/proc/%d/task/%d/children", pid, pid))
+		if err != nil {
+			return
+		}
+		for _, field := range strings.Fields(string(data)) {
+			if child, convErr := strconv.Atoi(field); convErr == nil {
+				walk(child)
+			}
+		}
+	}
+	walk(p.Pid)
+	var firstErr error
+	for _, pid := range tree {
+		proc, err := os.FindProcess(pid)
+		if err == nil {
+			err = proc.Signal(syscall.SIGTERM)
+		}
+		if err != nil && pid == p.Pid {
+			firstErr = err
+		}
+	}
+	return firstErr
 }
 
 // Convenience functions for backward compatibility

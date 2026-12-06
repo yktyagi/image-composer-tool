@@ -59,7 +59,14 @@ func (p *debian13) Name(dist, arch string) string {
 // SupportsOverlay implements provider.OverlayCapable: every Debian target routes
 // overlay-mode templates through the overlay pipeline (see overlayPreProcess,
 // overlayBuildImage and overlayPostProcess).
-func (p *debian13) SupportsOverlay(_, _ string) bool {
+func (p *debian13) SupportsOverlay(dist, arch string) bool {
+	return SupportsOverlay(dist, arch)
+}
+
+// SupportsOverlay reports whether overlay-mode templates are supported for the
+// target. It needs no registered provider, so a caller can ask without the chroot
+// setup Register does.
+func SupportsOverlay(_, _ string) bool {
 	return true
 }
 

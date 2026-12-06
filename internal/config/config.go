@@ -993,6 +993,13 @@ func (t *ImageTemplate) GetAdditionalFileInfo() []AdditionalFileInfo {
 // shared assets from a parent template directory (for example,
 // image-templates/additionalfiles).
 func ResolveTemplateRelativePath(templatePaths []string, relativePath string) (string, bool) {
+	path, _, found := ResolveTemplateRelativeBase(templatePaths, relativePath)
+	return path, found
+}
+
+// ResolveTemplateRelativeBase is ResolveTemplateRelativePath that also returns
+// the directory the relative path was found under.
+func ResolveTemplateRelativeBase(templatePaths []string, relativePath string) (path, base string, found bool) {
 	cleanRelativePath := filepath.Clean(relativePath)
 
 	for _, templatePath := range templatePaths {
@@ -1000,7 +1007,7 @@ func ResolveTemplateRelativePath(templatePaths []string, relativePath string) (s
 		for {
 			candidatePath := filepath.Join(templateDir, cleanRelativePath)
 			if _, err := os.Stat(candidatePath); err == nil {
-				return candidatePath, true
+				return candidatePath, templateDir, true
 			}
 
 			parentDir := filepath.Dir(templateDir)
@@ -1011,7 +1018,7 @@ func ResolveTemplateRelativePath(templatePaths []string, relativePath string) (s
 		}
 	}
 
-	return "", false
+	return "", "", false
 }
 
 func (t *ImageTemplate) GetConfigurationInfo() []ConfigurationInfo {

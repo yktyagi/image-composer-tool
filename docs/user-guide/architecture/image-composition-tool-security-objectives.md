@@ -162,3 +162,13 @@ packages into the ICT cache.
 
 The overlay policy (upgrade, downgrade, removal, kernel and bootloader rules) and
 preflight checks apply exactly as they do for an overlay build.
+
+`image-composer-tool deploy` runs `apply` on a remote machine through the system
+`ssh` client, which is added to the command allowlist for this. It uses your SSH
+configuration, keys and host-key checking unchanged, and runs `sudo` on the
+target, so the target's sudo policy decides who may apply. It copies the binary,
+the `config` directory, the template files and a global configuration without the
+`ai` and `oep_installer` settings. Templates and `additionalFiles` can contain
+sensitive content, so treat the copied files as sensitive: they are left in
+`~/ict-deploy` on the target, readable only by the SSH user and root, and stay
+there until you remove them.
