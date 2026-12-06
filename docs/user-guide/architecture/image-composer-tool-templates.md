@@ -332,11 +332,13 @@ RAW, or the complete SBOM vs the baseline SBOM — see
 > [`overlayPolicy.allowPackageRemoval`](#overlaypolicy) is enabled, which permits a
 > conflict-driven removal of a baseline package a to-install package conflicts
 > with. The installed bootloader binary and the ESP are never modified regardless
-> of policy. The bootable kernel is likewise immutable unless
-> [`overlayPolicy.replaceKernel`](#overlaypolicy) is set, which swaps the kernel by
-> installing a new one and removing the baseline kernel family (the GRUB **config**
-> on the writable root is regenerated to boot it; the bootloader binary and ESP
-> still stay untouched).
+> of policy. The bootable kernel is likewise immutable unless an opt-in is set:
+> [`overlayPolicy.allowKernelUpgrade`](#overlaypolicy) upgrades an installed kernel
+> package in place and keeps the older kernels (DEB packages on a GRUB2 baseline),
+> and [`overlayPolicy.replaceKernel`](#overlaypolicy) swaps the kernel by
+> installing a new one and removing the baseline kernel family. Either way the GRUB
+> **config** on the writable root is regenerated to boot it; the bootloader binary
+> and ESP still stay untouched.
 >
 > **OS defaults do not apply.** Unlike a create-mode build, an overlay template is
 > **not** merged with the target's create-mode OS default configuration
@@ -452,6 +454,7 @@ top-level peer of `baseline` and may **only** be set when `baseline.mode` is
 |-------|------|----------|--------------|-------------|
 | `packageOperation` | string | No | `additive-only` (default), `additive-and-upgrade` | Permitted package operations. `additive-only`: packages may only be added. `additive-and-upgrade`: also permits upgrading baseline packages. Downgrades and removals require separate opt-ins below |
 | `allowDowngrade` | boolean | No | `false` (default), `true` | Permit downgrades selected by explicit APT `name_version` requests. Requires `packageOperation: additive-and-upgrade`. Does not bypass dependency checks, bootloader/kernel protection, or authorize removals |
+| `allowKernelUpgrade` | boolean | No | `false` (default), `true` | Permit upgrading an already-installed kernel image in place to a newer version of the same package (e.g. a weekly `linux-image-6.18-intel` refresh), keeping any other installed kernel as a GRUB fallback. Requires `packageOperation: additive-and-upgrade` and a GRUB2 baseline with DEB packages (on RPM, `rpm -U` would erase the older kernels); GRUB is regenerated afterwards. Kernel removal and downgrade stay blocked — use `replaceKernel` for a full swap |
 | `conflictPolicy` | string | No | `fail` (default), `allow-explicit` | How a package conflict detected during preflight is handled. `fail` aborts the build; `allow-explicit` permits a conflict only when the conflicting package was explicitly requested |
 | `kernelCmdline` | string | No | — | Optional kernel command-line override applied to the overlaid image (full-line replacement of `GRUB_CMDLINE_LINUX` on a GRUB2 baseline). Must not contain a double quote, dollar sign, backtick, backslash, or newline |
 | `grubDefault` | string | No | — | Optional `GRUB_DEFAULT` override (pins the default boot menu entry, e.g. the Ubuntu submenu path `Advanced options for Ubuntu>Ubuntu, with Linux <ver>`). Only applied on a GRUB2 baseline. Same character restrictions as `kernelCmdline` |
@@ -471,9 +474,10 @@ top-level peer of `baseline` and may **only** be set when `baseline.mode` is
 > versions such as `2.12-1` and `0:2.12-1` leave the baseline package untouched.
 > Downgrades remain blocked unless `allowDowngrade: true` is explicitly set.
 > The bootloader binary remains immutable in all cases, and the kernel
-> is immutable **unless** you explicitly opt into a swap with `replaceKernel` (see
-> below) — an overlay never upgrades a kernel image in place or reinstalls the
-> bootloader, regardless of `packageOperation`. Choose `additive-only` (the
+> is immutable **unless** you explicitly opt in: `allowKernelUpgrade` upgrades an
+> installed kernel package in place (it needs `additive-and-upgrade`, DEB packages
+> and a GRUB2 baseline), and `replaceKernel` swaps the kernel (see below). An
+> overlay never reinstalls the bootloader, regardless of `packageOperation`. Choose `additive-only` (the
 > default) to fail the build on any version bump to a baseline package.
 >
 > **Downgrades (`allowDowngrade`).** Opt-in and valid only with

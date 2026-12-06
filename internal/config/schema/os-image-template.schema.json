@@ -849,6 +849,11 @@
           "description": "Permit resolved baseline package downgrades only with packageOperation 'additive-and-upgrade'. Defaults to false. Does not relax dependency checks, bootloader/kernel protection, or authorize package removal.",
           "default": false
         },
+        "allowKernelUpgrade": {
+          "type": "boolean",
+          "description": "Permit upgrading an already-installed kernel image package in place to a newer version of the same package (e.g. a weekly linux-image-<x>-intel refresh). Only with packageOperation 'additive-and-upgrade' and on a GRUB2 baseline with DEB packages (not RPM); the GRUB config is regenerated afterwards. Kernel removal stays blocked. Defaults to false.",
+          "default": false
+        },
         "allowPackageRemoval": {
           "type": "boolean",
           "description": "Permit removing a baseline package that a to-install package conflicts with (e.g. installing dracut, which conflicts with initramfs-tools). Overlay mode is additive by default; when false (the default) such a conflict fails the build. When true, the conflicting baseline package is removed before install. Bootloader and bootable-kernel packages are never removed regardless of this flag. Only valid with packageOperation 'additive-and-upgrade' — removal is more invasive than an in-place upgrade, so it may not be enabled under the default 'additive-only'.",
@@ -890,6 +895,10 @@
       "allOf": [
         {
           "if": { "properties": { "allowDowngrade": { "const": true } }, "required": ["allowDowngrade"] },
+          "then": { "properties": { "packageOperation": { "const": "additive-and-upgrade" } }, "required": ["packageOperation"] }
+        },
+        {
+          "if": { "properties": { "allowKernelUpgrade": { "const": true } }, "required": ["allowKernelUpgrade"] },
           "then": { "properties": { "packageOperation": { "const": "additive-and-upgrade" } }, "required": ["packageOperation"] }
         },
         {

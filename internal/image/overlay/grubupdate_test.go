@@ -201,7 +201,7 @@ func TestRegenerateGrub_SkipsWhenNotGrub2(t *testing.T) {
 
 	for _, bl := range []string{"systemd-boot", "uki", "unknown"} {
 		info := &BaselineInfo{Bootloader: bl}
-		if err := RegenerateGrub(grubTemplate(""), info, "/mnt/root"); err != nil {
+		if err := RegenerateGrub(grubTemplate(""), info, "/mnt/root", false); err != nil {
 			t.Errorf("bootloader %q with no cmdline must be a clean no-op, got %v", bl, err)
 		}
 	}
@@ -217,7 +217,7 @@ func TestRegenerateGrub_ErrorsOnOverrideForNonGrub(t *testing.T) {
 	}
 	for name, tmpl := range cases {
 		t.Run(name, func(t *testing.T) {
-			err := RegenerateGrub(tmpl, &BaselineInfo{Bootloader: "systemd-boot"}, "/mnt/root")
+			err := RegenerateGrub(tmpl, &BaselineInfo{Bootloader: "systemd-boot"}, "/mnt/root", false)
 			if err == nil || !strings.Contains(err.Error(), "not grub2") {
 				t.Fatalf("override on a non-grub2 baseline must error, got %v", err)
 			}
@@ -233,7 +233,7 @@ func TestRegenerateGrub_SkipsWhenNoChange(t *testing.T) {
 	stubDetectKernels(t, []string{"6.8.0-40-generic"}) // same as baseline
 
 	info := &BaselineInfo{Bootloader: "grub2", Kernels: []string{"6.8.0-40-generic"}}
-	if err := RegenerateGrub(grubTemplate(""), info, "/mnt/root"); err != nil {
+	if err := RegenerateGrub(grubTemplate(""), info, "/mnt/root", false); err != nil {
 		t.Fatalf("no cmdline + no new kernel must skip cleanly, got %v", err)
 	}
 	if called {
@@ -246,7 +246,7 @@ func TestRegenerateGrub_RunsOnNewKernel(t *testing.T) {
 	stubDetectKernels(t, []string{"6.8.0-40-generic", "6.8.0-50-generic"})
 
 	info := &BaselineInfo{Bootloader: "grub2", Kernels: []string{"6.8.0-40-generic"}}
-	if err := RegenerateGrub(grubTemplate(""), info, "/mnt/root"); err != nil {
+	if err := RegenerateGrub(grubTemplate(""), info, "/mnt/root", false); err != nil {
 		t.Fatalf("RegenerateGrub: %v", err)
 	}
 	if *gotCmd == "" {
@@ -261,7 +261,7 @@ func TestRegenerateGrub_RunsOnCmdlineSet(t *testing.T) {
 	written := stubGrubDefaults(t, &content)
 
 	info := &BaselineInfo{Bootloader: "grub2", Kernels: []string{"6.8.0-40-generic"}}
-	if err := RegenerateGrub(grubTemplate("console=ttyS0,115200n8"), info, "/mnt/root"); err != nil {
+	if err := RegenerateGrub(grubTemplate("console=ttyS0,115200n8"), info, "/mnt/root", false); err != nil {
 		t.Fatalf("RegenerateGrub: %v", err)
 	}
 	if !strings.Contains(*written, "GRUB_CMDLINE_LINUX=\"console=ttyS0,115200n8\"") {
@@ -280,7 +280,7 @@ func TestRegenerateGrub_RunsOnGrubDefaultSet(t *testing.T) {
 
 	const wantDefault = "Advanced options for Ubuntu>Ubuntu, with Linux 6.18-intel"
 	info := &BaselineInfo{Bootloader: "grub2", Kernels: []string{"6.8.0-40-generic"}}
-	if err := RegenerateGrub(grubTemplateFull("", wantDefault), info, "/mnt/root"); err != nil {
+	if err := RegenerateGrub(grubTemplateFull("", wantDefault), info, "/mnt/root", false); err != nil {
 		t.Fatalf("RegenerateGrub: %v", err)
 	}
 	if !strings.Contains(*written, "GRUB_DEFAULT=\""+wantDefault+"\"") {
@@ -318,7 +318,7 @@ func TestRegenerateGrub_ReplaceKernelForcesRegenAndPinsDefault(t *testing.T) {
 	written := stubGrubDefaults(t, &content)
 
 	info := &BaselineInfo{Bootloader: "grub2", Kernels: []string{"6.8.0-40-generic"}}
-	if err := RegenerateGrub(grubTemplateReplaceKernel(""), info, "/mnt/root"); err != nil {
+	if err := RegenerateGrub(grubTemplateReplaceKernel(""), info, "/mnt/root", false); err != nil {
 		t.Fatalf("RegenerateGrub: %v", err)
 	}
 	if *gotCmd == "" {
@@ -339,7 +339,7 @@ func TestRegenerateGrub_ReplaceKernelKeepsExplicitDefault(t *testing.T) {
 
 	const wantDefault = "Advanced options for Ubuntu>Ubuntu, with Linux 6.11.0-1004-oem"
 	info := &BaselineInfo{Bootloader: "grub2"}
-	if err := RegenerateGrub(grubTemplateReplaceKernel(wantDefault), info, "/mnt/root"); err != nil {
+	if err := RegenerateGrub(grubTemplateReplaceKernel(wantDefault), info, "/mnt/root", false); err != nil {
 		t.Fatalf("RegenerateGrub: %v", err)
 	}
 	if !strings.Contains(*written, "GRUB_DEFAULT=\""+wantDefault+"\"") {
@@ -356,9 +356,26 @@ func TestRegenerateGrub_ReplaceKernelErrorsOnNonGrub(t *testing.T) {
 	grubRegenExec = func(string, string) (string, error) { called = true; return "", nil }
 
 	info := &BaselineInfo{Bootloader: "systemd-boot"}
-	err := RegenerateGrub(grubTemplateReplaceKernel(""), info, "/mnt/root")
+	err := RegenerateGrub(grubTemplateReplaceKernel(""), info, "/mnt/root", false)
 	if err == nil {
 		t.Fatal("expected an error for replaceKernel on a non-grub2 baseline")
+	}
+	if called {
+		t.Error("generator must not run on a non-grub2 baseline")
+	}
+}
+
+// An in-place kernel upgrade needs GRUB regeneration, so a non-GRUB2 baseline is
+// rejected before anything runs.
+func TestRegenerateGrub_KernelUpgradeErrorsOnNonGrub(t *testing.T) {
+	origExec := grubRegenExec
+	defer func() { grubRegenExec = origExec }()
+	called := false
+	grubRegenExec = func(string, string) (string, error) { called = true; return "", nil }
+
+	info := &BaselineInfo{Bootloader: "systemd-boot"}
+	if err := RegenerateGrub(grubTemplate(""), info, "/mnt/root", true); err == nil {
+		t.Fatal("expected an error for a kernel upgrade on a non-grub2 baseline")
 	}
 	if called {
 		t.Error("generator must not run on a non-grub2 baseline")
@@ -373,7 +390,7 @@ func TestRegenerateGrub_AppliesBothOverridesInOnePass(t *testing.T) {
 
 	info := &BaselineInfo{Bootloader: "grub2"}
 	tmpl := grubTemplateFull("console=ttyS0", "Advanced options for Ubuntu>Ubuntu, with Linux 6.18-intel")
-	if err := RegenerateGrub(tmpl, info, "/mnt/root"); err != nil {
+	if err := RegenerateGrub(tmpl, info, "/mnt/root", false); err != nil {
 		t.Fatalf("RegenerateGrub: %v", err)
 	}
 	if !strings.Contains(*written, "GRUB_CMDLINE_LINUX=\"console=ttyS0\"") {
@@ -411,7 +428,7 @@ func TestRegenerateGrub_DefaultsWriteUsesConfinedPath(t *testing.T) {
 	grubDefaultWriteFn = func(p string, _ []byte) error { gotWritePath = p; return nil }
 
 	info := &BaselineInfo{Bootloader: "grub2"}
-	if err := RegenerateGrub(grubTemplate("console=ttyS0"), info, "/mnt/root"); err != nil {
+	if err := RegenerateGrub(grubTemplate("console=ttyS0"), info, "/mnt/root", false); err != nil {
 		t.Fatalf("RegenerateGrub: %v", err)
 	}
 	if gotResolveRoot != "/mnt/root" || gotResolveRel != "/"+grubDefaultsRelPath {
@@ -440,7 +457,7 @@ func TestRegenerateGrub_DefaultsResolveFailureErrors(t *testing.T) {
 	grubDefaultWriteFn = func(string, []byte) error { wrote = true; return nil }
 
 	info := &BaselineInfo{Bootloader: "grub2"}
-	err := RegenerateGrub(grubTemplate("quiet"), info, "/mnt/root")
+	err := RegenerateGrub(grubTemplate("quiet"), info, "/mnt/root", false)
 	if err == nil || !strings.Contains(err.Error(), grubDefaultsRelPath) {
 		t.Fatalf("a failed confinement resolve must error clearly, got %v", err)
 	}
@@ -455,7 +472,7 @@ func TestRegenerateGrub_CmdlineFileAbsentErrors(t *testing.T) {
 	stubGrubDefaults(t, nil) // read fails with os.ErrNotExist
 
 	info := &BaselineInfo{Bootloader: "grub2"}
-	err := RegenerateGrub(grubTemplate("quiet"), info, "/mnt/root")
+	err := RegenerateGrub(grubTemplate("quiet"), info, "/mnt/root", false)
 	if err == nil || !strings.Contains(err.Error(), grubDefaultsRelPath) {
 		t.Fatalf("a missing grub defaults file must error clearly, got %v", err)
 	}
@@ -470,7 +487,7 @@ func TestRegenerateGrub_GeneratorFailureSurfaces(t *testing.T) {
 	grubRegenExec = func(string, string) (string, error) { return "grub error detail", errors.New("exit status 1") }
 
 	info := &BaselineInfo{Bootloader: "grub2", Kernels: []string{"6.8.0-40-generic"}}
-	err := RegenerateGrub(grubTemplate(""), info, "/mnt/root")
+	err := RegenerateGrub(grubTemplate(""), info, "/mnt/root", false)
 	if err == nil || !strings.Contains(err.Error(), "grub") {
 		t.Fatalf("a present-but-failing generator must surface, got %v", err)
 	}
@@ -491,7 +508,7 @@ func TestRegenerateGrub_NoGeneratorWithWorkToDoErrors(t *testing.T) {
 	stubDetectKernels(t, []string{"6.8.0-40-generic", "6.8.0-50-generic"}) // a new kernel => work to do
 
 	info := &BaselineInfo{Bootloader: "grub2", Kernels: []string{"6.8.0-40-generic"}}
-	err := RegenerateGrub(grubTemplate(""), info, "/mnt/root")
+	err := RegenerateGrub(grubTemplate(""), info, "/mnt/root", false)
 	if err == nil || !strings.Contains(err.Error(), "no GRUB config generator") {
 		t.Fatalf("a missing generator with work to do must be a hard error, got %v", err)
 	}
@@ -502,13 +519,13 @@ func TestRegenerateGrub_NoGeneratorWithWorkToDoErrors(t *testing.T) {
 
 func TestRegenerateGrub_NilGuards(t *testing.T) {
 	info := &BaselineInfo{Bootloader: "grub2"}
-	if err := RegenerateGrub(nil, info, "/mnt/root"); err == nil {
+	if err := RegenerateGrub(nil, info, "/mnt/root", false); err == nil {
 		t.Error("expected error for nil template")
 	}
-	if err := RegenerateGrub(grubTemplate(""), nil, "/mnt/root"); err == nil {
+	if err := RegenerateGrub(grubTemplate(""), nil, "/mnt/root", false); err == nil {
 		t.Error("expected error for nil info")
 	}
-	if err := RegenerateGrub(grubTemplate(""), info, ""); err == nil {
+	if err := RegenerateGrub(grubTemplate(""), info, "", false); err == nil {
 		t.Error("expected error for empty root mount")
 	}
 }

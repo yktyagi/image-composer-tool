@@ -78,11 +78,20 @@ const shimGlob = "boot/efi/EFI/*/shim*.efi"
 //
 // Gating: the stage runs only for a GRUB2 baseline (info.Bootloader == "grub2",
 // which covers both the apt boot/grub and rpm boot/grub2 layouts) AND only when
-// there is something to do — a non-empty kernelCmdline OR a kernel version that
-// appeared since the pre-install baseline scan. A grub.cfg is NOT regenerated
-// merely because an existing kernel's initramfs was rebuilt (added firmware or
-// modules): the menu entries key on kernel version/path, so only a NEW kernel
-// warrants a new entry, and regenerating otherwise would be needless churn.
+// there is something to do: a non-empty kernelCmdline or grubDefault, a kernel
+// version that appeared since the pre-install baseline scan, a kernel version
+// that disappeared, a kernel replacement (overlayPolicy.replaceKernel), or
+// kernelUpgraded. A grub.cfg is NOT regenerated merely because an existing
+// kernel's initramfs was rebuilt (added firmware or modules): the menu entries key
+// on kernel version/path, so only a changed kernel set warrants new entries, and
+// regenerating otherwise would be needless churn.
+//
+// kernelUpgraded must be true when the install upgraded an already installed
+// kernel package in place (overlayPolicy.allowKernelUpgrade). Such an upgrade can
+// keep the same version string (a package revision bump) or leave a stale
+// /lib/modules directory that hides the new version, so the version comparison
+// alone cannot see it; passing false then leaves GRUB's menu stale. Callers that
+// installed no upgraded kernel package pass false.
 //
 // On a non-GRUB baseline (systemd-boot/uki/unknown) with no cmdline the stage is
 // a clean no-op (those bootloaders manage entries via kernel-install hooks). A
@@ -99,7 +108,7 @@ const shimGlob = "boot/efi/EFI/*/shim*.efi"
 // silent skip — emitting a stale grub.cfg would drop the requested boot change.
 // A present-but-failing generator is likewise an error, so a failed regeneration
 // prevents image emission.
-func RegenerateGrub(template *config.ImageTemplate, info *BaselineInfo, rootMount string) (err error) {
+func RegenerateGrub(template *config.ImageTemplate, info *BaselineInfo, rootMount string, kernelUpgraded bool) (err error) {
 	if template == nil {
 		return fmt.Errorf("overlay grub regen: template cannot be nil")
 	}
@@ -118,12 +127,14 @@ func RegenerateGrub(template *config.ImageTemplate, info *BaselineInfo, rootMoun
 		replaceKernel = template.OverlayPolicy.ReplaceKernel != nil
 	}
 
-	// Only a GRUB2 baseline is in scope. A requested cmdline/grubDefault or a kernel
-	// swap on a non-GRUB baseline fails loudly; with none set it is a no-op.
+	// Only a GRUB2 baseline is in scope. A requested cmdline/grubDefault, a kernel
+	// swap or a kernel upgrade on a non-GRUB baseline fails loudly; with none set
+	// it is a no-op.
 	if info.Bootloader != "grub2" {
-		if cmdline != "" || grubDefault != "" || replaceKernel {
-			return fmt.Errorf("overlay grub regen: overlayPolicy.kernelCmdline/grubDefault/replaceKernel is set but the baseline "+
-				"bootloader is %q, not grub2; these are only supported on GRUB2 baselines", info.Bootloader)
+		if cmdline != "" || grubDefault != "" || replaceKernel || kernelUpgraded {
+			return fmt.Errorf("overlay grub regen: GRUB regeneration is needed for overlayPolicy.kernelCmdline, "+
+				"overlayPolicy.grubDefault, overlayPolicy.replaceKernel or overlayPolicy.allowKernelUpgrade, but the "+
+				"baseline bootloader is %q, not grub2; they are only supported on GRUB2 baselines", info.Bootloader)
 		}
 		log.Infof("Overlay grub regen: baseline bootloader is %q (not grub2); skipping GRUB regeneration", info.Bootloader)
 		return nil
@@ -150,12 +161,18 @@ func RegenerateGrub(template *config.ImageTemplate, info *BaselineInfo, rootMoun
 		log.Infof("Overlay grub regen: kernel replaced in baseline image: %v -> %v", info.Kernels, afterKernels)
 	}
 
-	// Nothing to do: no overrides, no newly-added kernel, and no kernel swap. A
-	// kernel swap always forces regeneration (independent of addedKernels) so the
-	// removed kernel's menu entry is dropped even in the edge case where the new
-	// kernel's version string coincides with the removed one's.
-	if cmdline == "" && grubDefault == "" && len(newKernels) == 0 && !replaceKernel {
-		log.Infof("Overlay grub regen: no kernel command line/default override and no new kernel; skipping GRUB regeneration")
+	// Nothing to do: no overrides, no newly-added kernel, no kernel swap or
+	// in-place kernel upgrade, and no kernel removed. A swap or an upgraded kernel
+	// package always forces regeneration (independent of addedKernels): an in-place
+	// upgrade can keep the same version string (a package revision bump), or a stale
+	// /lib/modules dir can hide the new version, while the old kernel image is gone.
+	// A removed kernel is one present before and absent after: addedKernels with
+	// its arguments swapped.
+	removedKernels := addedKernels(afterKernels, info.Kernels)
+	kernelChanged := replaceKernel || kernelUpgraded || len(removedKernels) > 0
+	if cmdline == "" && grubDefault == "" && len(newKernels) == 0 && !kernelChanged {
+		log.Infof("Overlay grub regen: no kernel command line/default override and no kernel added, " +
+			"removed, upgraded or replaced; skipping GRUB regeneration")
 		return nil
 	}
 
@@ -167,7 +184,7 @@ func RegenerateGrub(template *config.ImageTemplate, info *BaselineInfo, rootMoun
 
 	// Best-effort Secure Boot advisory before regenerating: a locally-added or
 	// swapped-in kernel may be unsigned on an SB baseline.
-	warnIfSecureBootUnsigned(template, rootMount, len(newKernels) > 0 || replaceKernel)
+	warnIfSecureBootUnsigned(template, rootMount, len(newKernels) > 0 || replaceKernel || kernelUpgraded)
 
 	cmd, tool, present, cerr := grubRegenCommand(rootMount)
 	if cerr != nil {
@@ -175,12 +192,14 @@ func RegenerateGrub(template *config.ImageTemplate, info *BaselineInfo, rootMoun
 	}
 	if !present {
 		// Reaching here means there IS work to do (a cmdline/grubDefault override or
-		// a newly added kernel — the no-op gate above already returned otherwise).
-		// A missing generator therefore cannot be a clean skip: it would emit a
-		// successful build whose grub.cfg is stale, silently dropping the requested
-		// boot change / new kernel entry. Fail the build instead.
+		// a kernel that was added, swapped, upgraded or removed — the no-op gate above
+		// already returned otherwise). A missing generator therefore cannot be a
+		// clean skip: it would emit a successful build whose grub.cfg is stale,
+		// silently dropping the requested boot change / kernel entries. Fail the
+		// build instead.
 		return fmt.Errorf("overlay grub regen: no GRUB config generator (update-grub/grub-mkconfig) present in baseline, " +
-			"but a kernel command line/default override or a newly added kernel requires regenerating grub.cfg")
+			"but a kernel command line/default override or a kernel change (added, swapped, upgraded or removed) " +
+			"requires regenerating grub.cfg")
 	}
 
 	// Mount the pseudo-filesystems for the generator and tear them down after; the
@@ -219,6 +238,20 @@ func addedKernels(before, after []string) []string {
 		}
 	}
 	return added
+}
+
+// hasKernelUpgrade reports whether the approved plan upgrades a kernel package in
+// place (allowed by overlayPolicy.allowKernelUpgrade).
+func hasKernelUpgrade(report *PreflightReport) bool {
+	if report == nil {
+		return false
+	}
+	for _, a := range report.Actions {
+		if a.Kernel && a.Type == ActionUpgrade {
+			return true
+		}
+	}
+	return false
 }
 
 // applyGrubDefaults full-line-replaces the requested GRUB defaults keys in the
@@ -362,15 +395,15 @@ func secureBootBaseline(rootMount string) bool {
 // needsSecureBootWarning reports whether an advisory Secure Boot warning is
 // warranted: a kernel was added by the overlay, the baseline is a Secure Boot
 // setup, and the template carries no signing material to re-sign it. It is pure
-// over the (immutability/keys) template state and kernelAdded, so the decision is
+// over the (immutability/keys) template state and kernelAddedOrUpgraded, so the decision is
 // unit-testable.
 //
-// The signal is kernelAdded specifically (not "a boot artifact was regenerated"):
+// The signal is kernelAddedOrUpgraded specifically (not "a boot artifact was regenerated"):
 // a regenerated grub.cfg is not part of the shim signature chain, so it raises no
 // Secure Boot concern on its own — only a locally-added, unsigned kernel image
 // does. See warnIfSecureBootUnsigned.
-func needsSecureBootWarning(template *config.ImageTemplate, rootMount string, kernelAdded bool) bool {
-	if !kernelAdded || !secureBootBaseline(rootMount) {
+func needsSecureBootWarning(template *config.ImageTemplate, rootMount string, kernelAddedOrUpgraded bool) bool {
+	if !kernelAddedOrUpgraded || !secureBootBaseline(rootMount) {
 		return false
 	}
 	return !hasSigningMaterial(template)
@@ -395,12 +428,12 @@ func hasSigningMaterial(template *config.ImageTemplate) bool {
 // grub.cfg is not part of the shim signature chain. The real Secure Boot risk is
 // a locally-added, unsigned kernel image, which will be rejected by firmware — the
 // warning surfaces that so the operator can sign it out of band.
-func warnIfSecureBootUnsigned(template *config.ImageTemplate, rootMount string, kernelAdded bool) {
-	if !needsSecureBootWarning(template, rootMount, kernelAdded) {
+func warnIfSecureBootUnsigned(template *config.ImageTemplate, rootMount string, kernelAddedOrUpgraded bool) {
+	if !needsSecureBootWarning(template, rootMount, kernelAddedOrUpgraded) {
 		return
 	}
 	log.Warnf("Overlay grub regen: baseline appears to use Secure Boot but no signing material is configured; " +
-		"the newly added kernel may be unsigned and may fail to boot under Secure Boot (the regenerated grub.cfg is " +
+		"a newly added or upgraded kernel may be unsigned and may fail to boot under Secure Boot (the regenerated grub.cfg is " +
 		"not part of the shim signature chain and is not itself the concern). " +
 		"Sign the kernel out of band or provide signing material.")
 }

@@ -105,7 +105,7 @@ func TestRegenerateGrub_RealMountedBaseline(t *testing.T) {
 		// there IS work to do, so RegenerateGrub hard-errors. The defaults-file apply
 		// runs before the generator probe, so the on-disk rewrite (asserted below) still
 		// takes effect; we require the error rather than tolerate a silent stale-config.
-		rerr := RegenerateGrub(tmpl, info, l.RootMount)
+		rerr := RegenerateGrub(tmpl, info, l.RootMount, false)
 		if rerr == nil || !strings.Contains(rerr.Error(), "no GRUB config generator") {
 			t.Fatalf("bare root with work to do must hard-error on the missing generator, got %v", rerr)
 		}
@@ -194,7 +194,7 @@ func TestRegenerateGrub_RealGrubMkconfig(t *testing.T) {
 
 		info := &BaselineInfo{Bootloader: "grub2", PackageManager: PackageManagerAPT, Kernels: nil}
 		const wantCmdline = "console=ttyS0,115200n8"
-		if rerr := RegenerateGrub(grubTemplate(wantCmdline), info, l.RootMount); rerr != nil {
+		if rerr := RegenerateGrub(grubTemplate(wantCmdline), info, l.RootMount, false); rerr != nil {
 			t.Fatalf("RegenerateGrub: %v", rerr)
 		}
 
