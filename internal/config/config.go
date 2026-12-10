@@ -1789,6 +1789,19 @@ func (t *ImageTemplate) validateISOOverlay(format string) error {
 		return fmt.Errorf("disk.maxSize is not supported when baseline.source.format is %q: an installer ISO has no disk to grow",
 			BaselineFormatISO)
 	}
+	// The build runs programs from the ISO as root in a plain chroot, which is not a
+	// sandbox, so a downloaded ISO must be authenticated before it is used. A local
+	// path is the image owner's responsibility (the checksum is still verified when set).
+	if src := t.Baseline.Source; src != nil && strings.TrimSpace(src.URL) != "" && strings.TrimSpace(src.SHA256) == "" {
+		return fmt.Errorf("baseline.source.sha256 is required when baseline.source.url is set and the format is %q: "+
+			"the build runs programs from the ISO as root, so a downloaded ISO must be checked against the SHA-256 "+
+			"published by its vendor (for Ubuntu, the SHA256SUMS file next to the ISO)", BaselineFormatISO)
+	}
+	if t.SystemConfig.Dkms.Enabled {
+		return fmt.Errorf("systemConfig.dkms is not supported when baseline.source.format is %q: "+
+			"the installer installs the packages on the target and nothing builds DKMS modules for the new kernel. "+
+			"Remove systemConfig.dkms, or supply prebuilt kernel module packages through packageRepositories", BaselineFormatISO)
+	}
 	if t.OverlayPolicy == nil {
 		return nil
 	}

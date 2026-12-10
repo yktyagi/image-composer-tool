@@ -14,7 +14,7 @@ func isoOverlayTemplate(imageType string) *ImageTemplate {
 		Target: TargetInfo{OS: "ubuntu", Dist: "ubuntu26", Arch: "x86_64", ImageType: imageType},
 		Baseline: &Baseline{
 			Mode:   BaselineModeOverlay,
-			Source: &BaselineSource{URL: "https://example.com/ubuntu.iso", Format: BaselineFormatISO},
+			Source: &BaselineSource{URL: "https://example.com/ubuntu.iso", Format: BaselineFormatISO, SHA256: testISOSHA256},
 		},
 	}
 }
@@ -61,6 +61,31 @@ func TestValidateISOOverlay(t *testing.T) {
 				tmpl.OverlayPolicy = &OverlayPolicy{ReplaceKernel: &ReplaceKernel{Package: "linux-image-x", EnableExtraModules: "intel_vpu"}}
 			},
 			wantErr: "enableExtraModules is not supported",
+		},
+		{
+			name:    "a url baseline without sha256 is rejected",
+			mutate:  func(tmpl *ImageTemplate) { tmpl.Baseline.Source.SHA256 = "" },
+			wantErr: "baseline.source.sha256 is required",
+		},
+		{
+			name:    "a url baseline with a blank sha256 is rejected",
+			mutate:  func(tmpl *ImageTemplate) { tmpl.Baseline.Source.SHA256 = "  " },
+			wantErr: "baseline.source.sha256 is required",
+		},
+		{
+			name: "a local path baseline without sha256 passes",
+			mutate: func(tmpl *ImageTemplate) {
+				tmpl.Baseline.Source = &BaselineSource{Path: "/tmp/ubuntu.iso", Format: BaselineFormatISO}
+			},
+		},
+		{
+			name:    "systemConfig.dkms enabled is rejected",
+			mutate:  func(tmpl *ImageTemplate) { tmpl.SystemConfig.Dkms = Dkms{Enabled: true} },
+			wantErr: "systemConfig.dkms is not supported",
+		},
+		{
+			name:   "systemConfig.dkms present but disabled passes",
+			mutate: func(tmpl *ImageTemplate) { tmpl.SystemConfig.Dkms = Dkms{Enabled: false} },
 		},
 		{
 			name: "pool package mode passes",

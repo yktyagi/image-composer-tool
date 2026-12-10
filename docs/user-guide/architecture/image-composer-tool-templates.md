@@ -268,7 +268,7 @@ place**.
 | `path` | string | one of `path`/`url` | Local filesystem path to the baseline image (no URI scheme) |
 | `url` | string | one of `path`/`url` | `https://` URL of the baseline image; downloaded over TLS before the overlay runs (plain `http` is rejected) |
 | `format` | string | No | Baseline format: `raw`, `qcow2`, `vhd`, `vhdx` or `iso` (default `raw`). `qcow2`, `vhd` and `vhdx` are converted to RAW before the overlay runs. `iso` overlays an Ubuntu installer ISO and writes an ISO; see [ISO baselines](#iso-baselines) |
-| `sha256` | string | No | `iso` only: the expected SHA-256 of the ISO (64 hex digits), checked after a download and before a local file is used. A build fails when it differs |
+| `sha256` | string | `iso` with `url` | `iso` only: the expected SHA-256 of the ISO (64 hex digits), checked after a download and before a local file is used. A build fails when it differs. **Required when `url` is set** (the template fails validation without it); optional for a local `path` |
 | `sbomPath` | string | No | Local filesystem path (no URI scheme) to an externally-supplied SPDX SBOM (JSON) describing the baseline image. Defaults to unset. See [SBOM generation](#sbom-generation-overlay-mode) below |
 
 ```yaml
@@ -289,6 +289,14 @@ requires `target.imageType: iso` and `target.os: ubuntu`; an ISO output in turn
 requires an ISO baseline. The ISO is never modified: a local file is used in place,
 and a downloaded one is kept in the workspace and reused while its `sha256`
 matches.
+
+> **Trust the ISO.** The build runs programs from the ISO as root in a plain chroot,
+> which isolates paths but is not a sandbox, so only overlay media you trust. A
+> downloaded ISO therefore **must** carry `baseline.source.sha256`: the template
+> fails `validate` and `build` without it. Take the value from the vendor (for
+> Ubuntu, the `SHA256SUMS` file next to the ISO). For a local `path` the image
+> owner is responsible for where the file came from; a `sha256` is still checked
+> when it is set. Build in a disposable VM or CI runner, not on a shared host.
 
 ```yaml
 target:
@@ -334,8 +342,19 @@ What an ISO overlay does differently from a disk-image overlay:
 - **`kernelCmdline` and `grubDefault`** are written as a GRUB drop-in,
   `/etc/default/grub.d/99-ict-overlay.cfg`, that the installed system reads. The
   live session's boot entries are unchanged, and so is its kernel.
-- **Rejected for an ISO:** `disk.maxSize` (there is no disk) and any `format` other
-  than `iso` with `imageType: iso`.
+- **Rejected for an ISO:** `disk.maxSize` (there is no disk), any `format` other
+  than `iso` with `imageType: iso`, and `systemConfig.dkms.enabled: true`
+  (see **No DKMS support** below). `image-composer-tool validate` and `build` stop
+  with an error that names the setting.
+- **No DKMS support.** The overlay ISO flow does not build DKMS kernel modules.
+  `systemConfig.dkms` runs only for RAW builds, and an ISO build rejects it instead
+  of ignoring it. A DKMS source package listed in `packages` would be built by the
+  installer on the target, in a chroot that reports the live session's kernel, not
+  the new one, and nothing would check the result at build time. If a platform needs
+  an out-of-tree module with an overlay ISO, supply it as a prebuilt kernel module
+  package for the exact kernel in the overlay (for example through
+  `packageRepositories[].downloads`). Building and signing modules at build time
+  is a possible later extension; see the ADR.
 - **Downgrades:** `overlayPolicy.allowDowngrade` works as for other overlays (exact
   `name_version` pins). Because the installer cannot downgrade, those packages and the
   new packages they need are installed in the overlay layer instead of the pool.
@@ -362,9 +381,10 @@ What an ISO overlay does differently from a disk-image overlay:
   server installer otherwise treats the file as a complete unattended config and
   stops with "neither identity nor user-data provided". The overlay's source is
   preselected on the installer's source screen ("Ubuntu Server (ict)").
-- **Validated on** Ubuntu 26.04.1 desktop and live-server. Ubuntu 24.04 has not
-  been tried; any Ubuntu ISO whose default installer source is `fsimage-layered`
-  should work. The ISO can be a local `path` or an https `url`.
+- **Validated on** Ubuntu 24.04.5, 26.04 and 26.04.1 desktop and live-server (24.04.5
+  and later; the 24.04 desktop run used the 24.04.5.1 ISO); any Ubuntu ISO whose
+  default installer source is `fsimage-layered` should work. Official flavours are
+  not tested. The ISO can be a local `path` or an https `url`.
 - **Output:** `<image.name>-<version>.iso` in the build directory, with
   `.delta.spdx.json` beside it (and `.complete.spdx.json` when a base SBOM exists).
   `version` is `image.version`, else the ISO's `VERSION_ID`.

@@ -25,9 +25,13 @@
   ISO's default source); the output ISO's installer offers only the overlay's own
   source, since the ISO's other sources carry none of the overlay;
   `overlayPolicy.replaceKernel` removes the stock kernel from the installed system.
-  Ubuntu only, validated on 26.04.1 desktop and live-server (the server installer
+  Ubuntu only, validated on 24.04.5, 26.04 and 26.04.1 desktop and live-server (the server installer
   stays interactive, with the overlay's source preselected). `disk.maxSize` and
-  `replaceKernel.enableExtraModules` are rejected for an ISO. `allowDowngrade` is
+  `replaceKernel.enableExtraModules` are rejected for an ISO, and so is
+  `systemConfig.dkms.enabled` (DKMS modules are not built in the ISO flow;
+  `validate` fails with a message). A `url` ISO baseline requires
+  `baseline.source.sha256`, because the build runs the ISO's own programs as root
+  and a downloaded ISO must be authenticated first. `allowDowngrade` is
   supported: the downgraded packages are installed in the overlay layer, because
   the installer cannot downgrade. The downgraded packages are not held, so a later
   `apt upgrade` on an installed system with a network repository can undo the

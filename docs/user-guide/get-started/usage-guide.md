@@ -238,8 +238,8 @@ offline: everything it needs is on the media.
 
 **Write the template.** Start from the example in
 [ISO baselines](../architecture/image-composer-tool-templates.md#iso-baselines):
-set `baseline.source.format: iso`, give the ISO as `path` or `url` with its
-`sha256`, and set `target.imageType: iso`. List packages in `systemConfig.packages`
+set `baseline.source.format: iso`, give the ISO as a local `path`, or as a `url`
+(which requires its `sha256`), and set `target.imageType: iso`. List packages in `systemConfig.packages`
 as for any overlay. To replace the stock kernel, use `overlayPolicy.replaceKernel`.
 
 ```bash
